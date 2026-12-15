@@ -1,0 +1,40 @@
+{
+  "name": "@gelatin/three-bridge",
+  "version": "0.1.0",
+  "description": "Zero-overhead 1:1 Three.js r187 -> @gelatin/engine WebGPU bridge with SoA dirty-slab scene graph, fast-path Gelatin PBR/CLOD/BVH/clustered lights, MRT, and MIT ShaderChunk.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "gelatin-convert": "./cli/gelatin-convert.mjs",
+    "gelatin-verify-convert": "./cli/gelatin-verify-convert.mjs"
+  },
+  "dependencies": {
+    "@gelatin/engine": "file:../Gelatin4"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./webgpu": "./src/webgpu.mjs",
+    "./tsl": "./src/tsl.mjs",
+    "./vite-plugin": "./src/vite-plugin.mjs",
+    "./glsl-bridge-loader": "./src/glsl-bridge-loader.mjs",
+    "./addons/libs/*.js": "./src/addons/libs/*.mjs",
+    "./addons/libs/*": "./src/addons/libs/*.mjs",
+    "./addons/*.js": "./src/addons/*.mjs",
+    "./addons/*": "./src/addons/*.mjs",
+    "./examples/jsm/Addons.js": "./src/addons/Addons.mjs",
+    "./examples/jsm/libs/*.js": "./src/addons/libs/*.mjs",
+    "./examples/jsm/libs/*": "./src/addons/libs/*.mjs",
+    "./examples/jsm/*.js": "./src/addons/*.mjs",
+    "./examples/jsm/*": "./src/addons/*.mjs",
+    "./src/math/MathUtils.js": "./src/math.mjs",
+    "./src/math/MathUtils": "./src/math.mjs",
+    "./src/*": "./src/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
