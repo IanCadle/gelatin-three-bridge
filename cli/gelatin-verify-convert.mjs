@@ -13,7 +13,20 @@ import {
   evaluateVisualParity,
   computeMotionDelta,
   renderComparisonPng,
+  summarizeTimingSamples,
+  countIntervalsOver,
+  classifyAuditErrors,
+  evaluateAuditGate,
+  evaluateHonestPerformance,
 } from './verify-metrics.mjs';
+
+export {
+  summarizeTimingSamples,
+  countIntervalsOver,
+  classifyAuditErrors,
+  evaluateAuditGate,
+  evaluateHonestPerformance,
+};
 
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_GELATIN_CHROME_HELPER = path.resolve(CLI_DIR, '../../Gelatin4/scripts/chrome.mjs');
@@ -68,6 +81,8 @@ export function buildGate1ProvenanceScript({ role = 'candidate', allowedThreePat
       role: CFG.role,
       contexts: [],
       errors: [],
+      consoleErrors: [],
+      shaderErrors: [],
       webgpuUncapturedErrors: [],
       gpuDevices: [],
       glContexts: [],
@@ -103,6 +118,60 @@ export function buildGate1ProvenanceScript({ role = 'candidate', allowedThreePat
       },
     };
     globalThis.__GELATIN_VERIFY_PROVENANCE__ = prov;
+
+    const shaderErrRe = /(?:GLSL\\s*->\\s*WGSL|UnknownVariable|shader\\s*(?:compile|compilation|validation)\\s*(?:error|failed)|WGSL\\s*(?:error|validation)|program\\s*link\\s*failed)/i;
+    function recordProvError(type, text) {
+      const msg = String(text || '');
+      prov.errors.push({ type, text: msg });
+      if (type === 'console.error') prov.consoleErrors.push(msg);
+      if (shaderErrRe.test(msg)) prov.shaderErrors.push(msg);
+    }
+
+    // Intercept console.error in-page so shader compile errors are ALWAYS caught even on visual passes
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      const origConsoleError = console.error.bind(console);
+      console.error = (...args) => {
+        const text = args.map((a) => (a instanceof Error ? (a.stack || a.message) : String(a))).join(' ');
+        recordProvError('console.error', text.slice(0, 800));
+        return origConsoleError(...args);
+      };
+    }
+
+    // Explicit GPU completion fence: WebGPU onSubmittedWorkDone + flushed WebGL2 fenceSync (gl.finish fallback)
+    async function waitWebGL2Fence(gl) {
+      if (!gl || (typeof gl.isContextLost === 'function' && gl.isContextLost())) return;
+      if (typeof gl.fenceSync === 'function' && typeof gl.clientWaitSync === 'function') {
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (sync) {
+          gl.flush();
+          const deadline = (globalThis.__gelatinOrigPerfNow ? globalThis.__gelatinOrigPerfNow() : performance.now()) + 15000;
+          try {
+            let status = gl.clientWaitSync(sync, 0, 0);
+            while (status === gl.TIMEOUT_EXPIRED) {
+              if ((globalThis.__gelatinOrigPerfNow ? globalThis.__gelatinOrigPerfNow() : performance.now()) > deadline) {
+                if (typeof gl.finish === 'function') gl.finish();
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 0));
+              status = gl.clientWaitSync(sync, 0, 0);
+            }
+          } finally {
+            try { gl.deleteSync(sync); } catch {}
+          }
+          return;
+        }
+      }
+      if (typeof gl.finish === 'function') gl.finish();
+    }
+
+    globalThis.__gelatinWaitGpuFence = async () => {
+      for (const dev of prov.gpuDevices) {
+        try { if (dev?.queue?.onSubmittedWorkDone) await dev.queue.onSubmittedWorkDone(); } catch {}
+      }
+      for (const gl of prov.glContexts) {
+        try { await waitWebGL2Fence(gl); } catch {}
+      }
+    };
 
     function estimateTextureBytes(desc) {
       if (!desc || !desc.size) return 0;
@@ -157,7 +226,7 @@ export function buildGate1ProvenanceScript({ role = 'candidate', allowedThreePat
             dev.addEventListener('uncapturederror', (ev) => {
               const msg = ev?.error?.message || String(ev?.error || 'WebGPU uncaptured error');
               prov.webgpuUncapturedErrors.push(msg);
-              prov.errors.push({ type: 'webgpu-uncaptured', text: msg });
+              recordProvError('webgpu-uncaptured', msg);
             });
           } catch {}
           if (typeof dev.createBuffer === 'function') {
@@ -217,10 +286,10 @@ export function buildGate1ProvenanceScript({ role = 'candidate', allowedThreePat
 
     if (typeof globalThis.addEventListener === 'function') {
       globalThis.addEventListener('error', (ev) => {
-        prov.errors.push({ type: 'window-error', text: ev?.message || String(ev?.error || 'error') });
+        recordProvError('window-error', ev?.message || String(ev?.error || 'error'));
       });
       globalThis.addEventListener('unhandledrejection', (ev) => {
-        prov.errors.push({ type: 'unhandledrejection', text: ev?.reason?.message || String(ev?.reason || 'rejection') });
+        recordProvError('unhandledrejection', ev?.reason?.message || String(ev?.reason || 'rejection'));
       });
     }
   })();`;
@@ -436,17 +505,126 @@ export function buildGate2LockstepScript({ seed = 0x5EED4040, defaultDtMs = 1000
         // Let microtasks settle
         await Promise.resolve();
       }
-      // Wait for GPU queue completion if WebGPU device(s) exist
+      // Wait for GPU completion via explicit WebGPU queue / WebGL2 fenceSync
       if (syncGpu) {
-        const devs = globalThis.__GELATIN_VERIFY_PROVENANCE__?.gpuDevices ?? [];
-        for (const dev of devs) {
-          try { if (dev?.queue?.onSubmittedWorkDone) await dev.queue.onSubmittedWorkDone(); } catch {}
+        if (typeof globalThis.__gelatinWaitGpuFence === 'function') {
+          await globalThis.__gelatinWaitGpuFence();
+        } else {
+          const devs = globalThis.__GELATIN_VERIFY_PROVENANCE__?.gpuDevices ?? [];
+          for (const dev of devs) {
+            try { if (dev?.queue?.onSubmittedWorkDone) await dev.queue.onSubmittedWorkDone(); } catch {}
+          }
         }
       }
       return {
         frame: steppedFrameCount,
         virtualPerfMs: +virtualPerfMs.toFixed(3),
         queuedCallbacks: queuedRafs.size,
+      };
+    };
+
+    // Honest GPU-fenced timing driver (120 paced rAF + 48-frame batch + 48 single-frame synced + CPU submit).
+    // Never reports rAF wait intervals as GPU time!
+    globalThis.__gelatinMeasureHonestTiming = async ({
+      warmupFrames = 24,
+      pacedFrames = 120,
+      batchFrames = 48,
+      singleFrames = 48,
+      dtMs = CFG.defaultDtMs,
+      onBeforeDraw = null,
+    } = {}) => {
+      const waitFence = async () => {
+        if (typeof globalThis.__gelatinWaitGpuFence === 'function') {
+          await globalThis.__gelatinWaitGpuFence();
+        }
+      };
+      const stepOnceSync = () => {
+        virtualPerfMs += dtMs;
+        steppedFrameCount++;
+        if (typeof onBeforeDraw === 'function') onBeforeDraw(steppedFrameCount);
+        const batch = [...queuedRafs.entries()];
+        queuedRafs.clear();
+        for (const [, cb] of batch) {
+          try { cb(virtualPerfMs); } catch (err) {
+            globalThis.__GELATIN_VERIFY_PROVENANCE__?.errors.push({ type: 'raf-step-error', text: err?.message || String(err) });
+            throw err;
+          }
+        }
+      };
+
+      // Freeze into deterministic stepped mode for warmup + batch + single-frame
+      globalThis.__gelatinFreezeClock(virtualPerfMs);
+      await waitFence();
+      for (let i = 0; i < warmupFrames; i++) {
+        stepOnceSync();
+        await Promise.resolve();
+      }
+      await waitFence();
+
+      // 1. Paced browser rAF cadence (120 draws, real rAF waits + final GPU fence included in FPS)
+      const pacedTimestamps = [];
+      let pacedFps = null;
+      let pacedIntervalsOver25ms = 0;
+      if (pacedFrames > 0 && origRAF) {
+        const pacedStart = origPerfNow();
+        await new Promise((resolve) => {
+          let drawn = 0;
+          const onRaf = () => {
+            const ts = origPerfNow();
+            pacedTimestamps.push(ts);
+            stepOnceSync();
+            drawn++;
+            if (drawn >= pacedFrames) resolve();
+            else origRAF(onRaf);
+          };
+          origRAF(onRaf);
+        });
+        await waitFence();
+        const pacedElapsedMs = origPerfNow() - pacedStart;
+        pacedFps = pacedElapsedMs > 0 ? +((pacedFrames * 1000) / pacedElapsedMs).toFixed(2) : null;
+        for (let i = 1; i < pacedTimestamps.length; i++) {
+          if (pacedTimestamps[i] - pacedTimestamps[i - 1] > 25) pacedIntervalsOver25ms++;
+        }
+      }
+
+      // 2. 48-frame back-to-back GPU batch (submit N frames back-to-back, wait ONCE for explicit GPU fence)
+      await waitFence();
+      const batchT0 = origPerfNow();
+      for (let i = 0; i < batchFrames; i++) {
+        stepOnceSync();
+      }
+      const batchSubmitEnd = origPerfNow();
+      await waitFence();
+      const batchEnd = origPerfNow();
+      const batchMsPerFrame = batchFrames > 0 ? +((batchEnd - batchT0) / batchFrames).toFixed(3) : null;
+      const batchCpuMsPerFrame = batchFrames > 0 ? +((batchSubmitEnd - batchT0) / batchFrames).toFixed(3) : null;
+
+      // 3. 48 individually fenced frames (CPU submit inside render() + single-frame wall-clock completion)
+      const cpuSubmitMsSamples = [];
+      const singleFrameMsSamples = [];
+      for (let i = 0; i < singleFrames; i++) {
+        const t0 = origPerfNow();
+        stepOnceSync();
+        const t1 = origPerfNow();
+        await waitFence();
+        const t2 = origPerfNow();
+        cpuSubmitMsSamples.push(+(t1 - t0).toFixed(3));
+        singleFrameMsSamples.push(+(t2 - t0).toFixed(3));
+      }
+
+      return {
+        warmupFrames,
+        batchFrames,
+        singleFrames,
+        batchMsPerFrame,
+        batchCpuMsPerFrame,
+        cpuSubmitMsSamples,
+        singleFrameMsSamples,
+        pacedRaf: {
+          draws: pacedTimestamps.length,
+          fps: pacedFps,
+          intervalsOver25ms: pacedIntervalsOver25ms,
+        },
       };
     };
 
@@ -667,24 +845,33 @@ export function computePerfStats(samples) {
   };
 }
 
-/** Aggregate ABBA `[Ref_A1, Cand_B1, Cand_B2, Ref_A2]` runs into a Gate 5 receipt. */
+/** Aggregate ABBA `[Ref_A1, Cand_B1, Cand_B2, Ref_A2]` runs into an honest Gate 5 receipt. */
 export function aggregateAbbaReceipt(runs) {
+  const refRuns = [];
+  const candRuns = [];
   const refGpu = [], candGpu = [], refCpu = [], candCpu = [];
   const refBoot = [], candBoot = [], refGap = [], candGap = [];
+  const refErrors = [], candErrors = [];
   let refLast = null, candLast = null;
 
   for (const r of runs) {
+    const singleSamples = r.singleFrameMsSamples ?? r.gpuMs ?? [];
+    const cpuSamples = r.cpuSubmitMsSamples ?? r.cpuMs ?? [];
     if (r.role === 'reference') {
-      refGpu.push(...(r.gpuMs ?? []));
-      refCpu.push(...(r.cpuMs ?? []));
+      refRuns.push(r);
+      refGpu.push(...singleSamples);
+      refCpu.push(...cpuSamples);
       if (Number.isFinite(r.coldBootMs)) refBoot.push(r.coldBootMs);
       if (Number.isFinite(r.maxStartupGapMs)) refGap.push(r.maxStartupGapMs);
+      if (Array.isArray(r.errors)) refErrors.push(...r.errors);
       refLast = r;
     } else {
-      candGpu.push(...(r.gpuMs ?? []));
-      candCpu.push(...(r.cpuMs ?? []));
+      candRuns.push(r);
+      candGpu.push(...singleSamples);
+      candCpu.push(...cpuSamples);
       if (Number.isFinite(r.coldBootMs)) candBoot.push(r.coldBootMs);
       if (Number.isFinite(r.maxStartupGapMs)) candGap.push(r.maxStartupGapMs);
+      if (Array.isArray(r.errors)) candErrors.push(...r.errors);
       candLast = r;
     }
   }
@@ -693,10 +880,28 @@ export function aggregateAbbaReceipt(runs) {
   const candGpuStats = computePerfStats(candGpu);
   const refCpuStats = computePerfStats(refCpu);
   const candCpuStats = computePerfStats(candCpu);
+  const honest = evaluateHonestPerformance(refRuns, candRuns);
+  const refErrSummary = classifyAuditErrors(refErrors);
+  const candErrSummary = classifyAuditErrors(candErrors);
+
+  // Never compute speedup from rAF intervals; prefer symmetric 48-frame GPU batch when present.
+  const batchRatioGT = honest.comparison.gtBatchRatio;
+  const batchSpeedup = honest.comparison.batchSpeedup;
 
   return {
+    pass: candErrSummary.zeroErrors,
+    methodology: 'honest-gpu-fenced-v2',
     schedule: runs.map((r) => r.label),
+    zeroErrors: candErrSummary.zeroErrors,
+    candidateErrorSummary: candErrSummary,
+    referenceErrorSummary: refErrSummary,
+    honest,
     reference: {
+      batchMsPerFrame: honest.reference.batchMsPerFrame,
+      batchMsPerPass: honest.reference.batchMsPerPass,
+      singleFrameMs: honest.reference.singleFrameMs,
+      cpuSubmitMs: honest.reference.cpuSubmitMs,
+      pacedRaf: honest.reference.pacedRaf,
       gpuMs: refGpuStats,
       cpuMs: refCpuStats,
       coldBootMs: computePerfStats(refBoot).median,
@@ -707,6 +912,11 @@ export function aggregateAbbaReceipt(runs) {
       vramMiB: refLast?.vramMiB ?? null,
     },
     candidate: {
+      batchMsPerFrame: honest.candidate.batchMsPerFrame,
+      batchMsPerPass: honest.candidate.batchMsPerPass,
+      singleFrameMs: honest.candidate.singleFrameMs,
+      cpuSubmitMs: honest.candidate.cpuSubmitMs,
+      pacedRaf: honest.candidate.pacedRaf,
       gpuMs: candGpuStats,
       cpuMs: candCpuStats,
       coldBootMs: computePerfStats(candBoot).median,
@@ -717,6 +927,8 @@ export function aggregateAbbaReceipt(runs) {
       vramMiB: candLast?.vramMiB ?? null,
     },
     speedup: {
+      batchRatioGT,
+      batchSpeedup,
       gpuMedianRatio: (refGpuStats.median && candGpuStats.median) ? +(refGpuStats.median / candGpuStats.median).toFixed(2) : null,
       cpuMedianRatio: (refCpuStats.median && candCpuStats.median) ? +(refCpuStats.median / candCpuStats.median).toFixed(2) : null,
     },
@@ -1063,9 +1275,12 @@ async function captureCheckpointSession(url, role, opts) {
   }
 }
 
-async function runAbbaSinglePass(url, role, label, { width, height, cpu, readyExpr, timeoutMs, seed, warmupFrames, measureFrames }) {
+async function runAbbaSinglePass(url, role, label, {
+  width, height, cpu, readyExpr, timeoutMs, seed,
+  warmupFrames = 24, batchFrames = 48, singleFrames = 48, pacedFrames = 120,
+}) {
   const session = await openVerifySession({
-    width, height, cpu, uncapped: true, developerFeatures: true,
+    width, height, cpu, uncapped: false, developerFeatures: true,
     lockLabel: `verify-abba-${label}`,
     initScripts: [
       buildGate1ProvenanceScript({ role }),
@@ -1077,55 +1292,46 @@ async function runAbbaSinglePass(url, role, label, { width, height, cpu, readyEx
     const result = await session.evaluate(`(async () => {
       if (globalThis.__GELATIN_BRIDGE_READY__) { try { await globalThis.__GELATIN_BRIDGE_READY__; } catch {} }
       const boot = globalThis.__gelatinGetBootMetrics();
-      const devs = globalThis.__GELATIN_VERIFY_PROVENANCE__?.gpuDevices ?? [];
-      const gls = globalThis.__GELATIN_VERIFY_PROVENANCE__?.glContexts ?? [];
-      const waitGpu = async () => {
-        for (const d of devs) { try { await d.queue?.onSubmittedWorkDone?.(); } catch {} }
-        for (const g of gls) { try { g.finish(); } catch {} }
-      };
-      // Freeze the rAF loop so we drive & time EXACTLY 1 frame at a time with symmetric GPU sync
-      // (eliminates 300-frame uncapped rAF queue backlog on fast WebGPU while forcing gl.finish() on WebGL2!).
-      const nowReal = globalThis.__gelatinOrigPerfNow || (() => performance.now());
-      globalThis.__gelatinFreezeClock(nowReal());
-      await waitGpu();
-      for (let i = 0; i < ${warmupFrames}; i++) {
-        await globalThis.__gelatinStepFrames(1, 1000 / 60);
-        await waitGpu();
-      }
-
-      const cpuMs = [];
-      const gpuMs = [];
       const tel = globalThis.__GELATIN_BRIDGE_TELEMETRY__ || globalThis.__THREE_VERIFY_HOOK__ || null;
       if (tel && Array.isArray(tel.gpuFrameTimesMs)) tel.gpuFrameTimesMs.length = 0;
 
-      for (let i = 0; i < ${measureFrames}; i++) {
-        const t0 = nowReal();
-        await globalThis.__gelatinStepFrames(1, 1000 / 60, false);
-        const t1 = nowReal();
-        await waitGpu();
-        const t2 = nowReal();
-        cpuMs.push(+(t1 - t0).toFixed(3));
-        // Prefer hardware WebGPU timestamp-query samples if bridge recorded them; else symmetric single-frame GPU completion
-        gpuMs.push(+(t2 - t0).toFixed(3));
-      }
+      const timing = await globalThis.__gelatinMeasureHonestTiming({
+        warmupFrames: ${warmupFrames},
+        pacedFrames: ${pacedFrames},
+        batchFrames: ${batchFrames},
+        singleFrames: ${singleFrames},
+        dtMs: 1000 / 60,
+      });
+
       const hwGpu = (tel && Array.isArray(tel.gpuFrameTimesMs) && tel.gpuFrameTimesMs.length > 0)
-        ? tel.gpuFrameTimesMs.slice(-${measureFrames})
-        : gpuMs;
+        ? tel.gpuFrameTimesMs.slice(-${singleFrames})
+        : null;
       const prov = globalThis.__GELATIN_VERIFY_PROVENANCE__;
       const vramBytes = (prov?.gpuResources?.liveBufferBytes ?? 0) + (prov?.gpuResources?.liveTextureBytes ?? 0);
       return {
         coldBootMs: boot.coldBootMs,
+        startupMs: boot.coldBootMs,
         maxStartupGapMs: boot.maxStartupGapMs,
-        cpuMs,
-        gpuMs: hwGpu,
-        hardwareTimestampsUsed: Boolean(tel?.gpuFrameTimesMs?.length),
+        batchMsPerFrame: timing.batchMsPerFrame,
+        batchCpuMsPerFrame: timing.batchCpuMsPerFrame,
+        singleFrameMsSamples: timing.singleFrameMsSamples,
+        cpuSubmitMsSamples: timing.cpuSubmitMsSamples,
+        pacedRaf: timing.pacedRaf,
+        // Keep legacy fields strictly symmetric (wall-clock GPU-fenced singleFrame & CPU submit — never mixed with rAF waits or one-sided HW timestamps!)
+        cpuMs: timing.cpuSubmitMsSamples,
+        gpuMs: timing.singleFrameMsSamples,
+        hardwareTimestampsMs: hwGpu,
+        hardwareTimestampsUsed: Boolean(hwGpu?.length),
         drawCalls: tel?.totalDrawCalls ?? null,
         triangles: tel?.triangles ?? null,
         jsHeapMiB: performance?.memory ? +(performance.memory.usedJSHeapSize / 1048576).toFixed(2) : null,
         vramMiB: +(vramBytes / 1048576).toFixed(2),
+        provErrors: prov?.errors ?? [],
       };
     })()`);
-    return { role, label, ...result };
+    const mergedErrors = [...session.pageErrors, ...(result.provErrors ?? [])];
+    const { provErrors: _ignored, ...rest } = result;
+    return { role, label, ...rest, errors: mergedErrors };
   } finally {
     await session.close();
   }
@@ -1153,8 +1359,10 @@ export async function verifyConvertedRepo({
     { label: 't3s', frame: 180 },
   ],
   hotkeys = ['KeyW', 'KeyD'],
-  abbaWarmupFrames = 20,
-  abbaMeasureFrames = 120,
+  abbaWarmupFrames = 24,
+  abbaMeasureFrames = 48,
+  abbaBatchFrames = 48,
+  abbaPacedFrames = 120,
   skipGate4 = false,
   skipGate5 = false,
   thresholds = DEFAULT_GATE3_THRESHOLDS,
@@ -1232,14 +1440,19 @@ export async function verifyConvertedRepo({
     };
   }
 
-  const zeroErrors = candRun.pageErrors.length === 0;
+  const candErrSummary = classifyAuditErrors([
+    ...candRun.pageErrors,
+    ...(candRun.finalSnap.provenance?.webgpuUncapturedErrors ?? []).map((t) => ({ type: 'webgpu-uncaptured', text: t })),
+  ]);
+  const zeroErrors = candErrSummary.zeroErrors;
   const gate3 = {
     pass: gate3Frames.every((f) => f.pass) && motionLiveness.pass && zeroErrors,
     mode,
     frames: gate3Frames,
     motionLiveness,
     zeroErrors,
-    candidateErrors: candRun.pageErrors,
+    errorSummary: candErrSummary,
+    candidateErrors: candErrSummary.errors,
     referenceErrors: refRun.pageErrors,
   };
 
@@ -1280,17 +1493,23 @@ export async function verifyConvertedRepo({
     };
   }
 
-  // Gate 5: ABBA Interleaved Hardware GPU Timestamps & VRAM
+  // Gate 5: ABBA Interleaved Honest GPU-Fenced Timing (48-frame batch + 48 single-frame + 120 paced rAF + CPU submit)
   let gate5 = { pass: true, skipped: true };
   if (!skipGate5) {
-    const abbaOpts = { width, height, cpu, readyExpr, timeoutMs, seed, warmupFrames: abbaWarmupFrames, measureFrames: abbaMeasureFrames };
+    const abbaOpts = {
+      width, height, cpu, readyExpr, timeoutMs, seed,
+      warmupFrames: abbaWarmupFrames,
+      batchFrames: abbaBatchFrames,
+      singleFrames: abbaMeasureFrames,
+      pacedFrames: abbaPacedFrames,
+    };
     const runs = [
       await runAbbaSinglePass(refUrl, 'reference', 'Ref_A1', abbaOpts),
       await runAbbaSinglePass(candUrl, 'candidate', 'Cand_B1', abbaOpts),
       await runAbbaSinglePass(candUrl, 'candidate', 'Cand_B2', abbaOpts),
       await runAbbaSinglePass(refUrl, 'reference', 'Ref_A2', abbaOpts),
     ];
-    gate5 = { pass: true, skipped: false, ...aggregateAbbaReceipt(runs) };
+    gate5 = { skipped: false, ...aggregateAbbaReceipt(runs) };
   }
 
   const report = {
@@ -1374,7 +1593,7 @@ async function main() {
   console.log(`  Gate 2 (Lockstep):      ${g.gate2.pass ? 'PASS' : 'FAIL'} (coldBoot=${g.gate2.candidate?.coldBootMs ?? '?'}ms, maxGap=${g.gate2.candidate?.maxStartupGapMs ?? '?'}ms)`);
   console.log(`  Gate 3 (Visual+Struct): ${g.gate3.pass ? 'PASS' : 'FAIL'} (${g.gate3.frames.map((f) => `${f.label}:SSIM=${f.visual.msSsim},dE=${f.visual.deltaE.median},tileP5=${f.visual.tileGrid.p5},edge=${f.visual.edge.edgeIoU}`).join(' | ')})`);
   console.log(`  Gate 4 (Interactive):   ${g.gate4.skipped ? 'SKIPPED' : (g.gate4.pass ? 'PASS' : 'FAIL')}`);
-  console.log(`  Gate 5 (ABBA Perf):     ${g.gate5.skipped ? 'SKIPPED' : `GPU ${g.gate5.reference.gpuMs.median}ms -> ${g.gate5.candidate.gpuMs.median}ms (${g.gate5.speedup.gpuMedianRatio ?? '?'}x)`}`);
+  console.log(`  Gate 5 (ABBA Perf):     ${g.gate5.skipped ? 'SKIPPED' : `${g.gate5.pass ? 'PASS' : 'FAIL'} | batch T=${g.gate5.reference.batchMsPerFrame ?? '?'}ms G=${g.gate5.candidate.batchMsPerFrame ?? '?'}ms (G/T=${g.gate5.speedup.batchRatioGT ?? '?'}x) | CPU T=${g.gate5.reference.cpuSubmitMs ?? '?'}ms G=${g.gate5.candidate.cpuSubmitMs ?? '?'}ms | single T=${g.gate5.reference.singleFrameMs ?? '?'}ms G=${g.gate5.candidate.singleFrameMs ?? '?'}ms | paced FPS T=${g.gate5.reference.pacedRaf?.fps ?? '?'} G=${g.gate5.candidate.pacedRaf?.fps ?? '?'} (>25ms: ${g.gate5.reference.pacedRaf?.intervalsOver25ms ?? '?'}/${g.gate5.candidate.pacedRaf?.intervalsOver25ms ?? '?'})`}`);
   console.log(`  Report saved:           ${reportPath}`);
   process.exit(report.verdict === 'PASS' ? 0 : 1);
 }

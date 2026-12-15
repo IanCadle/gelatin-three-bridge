@@ -27,6 +27,7 @@ const STANDARD_ATTR_NAMES = new Set(['position', 'normal', 'uv', 'uv1', 'uv2', '
 const _mvMat = new Matrix4();
 const _normMat = new Matrix3();
 const _modelNormMat = new Matrix3();
+const _idMat3 = new Matrix3();
 const _projRzMat = new Matrix4();
 const _idMat4 = new Matrix4();
 const _sunVpTmp = new Matrix4();
@@ -37,6 +38,9 @@ const _rimViewDir = new Vector3();
 const _hemiViewDir = new Vector3(0, 1, 0);
 const _dynOfs = [0];
 const _emissiveTmp = [0, 0, 0];
+const _zeroVec3 = [0, 0, 0];
+const _defaultSunDir = [0.5, 0.8, 0.3];
+const _defaultSunCol = [1, 1, 1];
 const _sunColorTmp = [0, 0, 0];
 const _rimColorTmp = [0, 0, 0];
 const _hemiSkyTmp = [0, 0, 0];
@@ -357,6 +361,20 @@ fn cs_mip(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) w
 }
 `;
 
+const MIP_COMPUTE_NPOT_WGSL = /* wgsl */`
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var srcSamp: sampler;
+@group(0) @binding(2) var dstTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<uniform> mipInfo: vec4<u32>; // x=dstW, y=dstH
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_mip_npot(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= mipInfo.x || gid.y >= mipInfo.y) { return; }
+  let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(mipInfo.x), f32(mipInfo.y));
+  textureStore(dstTex, gid.xy, textureSampleLevel(srcTex, srcSamp, uv, 0.0));
+}
+`;
+
 const MIP_BLIT_WGSL = `
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
 @group(0) @binding(1) var srcSamp: sampler;
@@ -399,7 +417,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 `;
 
 const PMREM_GGX_WGSL = /* wgsl */ `
-struct PmremParams { face: u32, sampleCount: u32, roughness: f32, _pad: f32 };
+struct PmremParams { face: u32, sampleCount: u32, roughness: f32, lodParam: f32 };
 @group(0) @binding(0) var srcCube: texture_cube<f32>;
 @group(0) @binding(1) var srcSamp: sampler;
 @group(0) @binding(2) var<uniform> p: PmremParams;
@@ -421,31 +439,64 @@ fn cubeDir(face: u32, uv: vec2<f32>) -> vec3<f32> {
     default: { return normalize(vec3<f32>(-s, -t, -1.0)); }
   }
 }
-@fragment fn fs_ggx_prefilter(inF: VsOut) -> @location(0) vec4<f32> {
+@fragment fn fs_ggx_fis(inF: VsOut) -> @location(0) vec4<f32> {
   let N = cubeDir(p.face, inF.uv);
+  if (p.roughness < 0.001) {
+    return vec4<f32>(textureSampleLevel(srcCube, srcSamp, N, 0.0).rgb, 1.0);
+  }
+  let alpha = p.roughness * p.roughness;
+  let alpha2 = alpha * alpha;
   let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(N.z) < 0.999);
   let T = normalize(cross(up, N));
   let B = cross(N, T);
-  let alpha = max(p.roughness * p.roughness, 0.002);
-  let a2 = alpha * alpha;
   let invN = 1.0 / f32(max(p.sampleCount, 1u));
   var acc = vec3<f32>(0.0);
   var totalW = 0.0;
   for (var i: u32 = 0u; i < p.sampleCount; i = i + 1u) {
-    let xi = vec2<f32>(f32(i) * invN, f32(reverseBits(i)) * 2.3283064365386963e-10);
-    let phi = 6.28318530718 * xi.x;
-    let cosTheta = sqrt((1.0 - xi.y) / max(1.0 + (a2 - 1.0) * xi.y, 1e-6));
-    let sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
-    let H = normalize(T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + N * cosTheta);
-    let L = normalize(2.0 * dot(N, H) * H - N);
-    let ndl = max(dot(N, L), 0.0);
+    let xiX = f32(i) * invN;
+    let xiY = f32(reverseBits(i)) * 2.3283064365386963e-10;
+    let oneMinusX = 1.0 - xiX;
+    let invQ = 1.0 / (oneMinusX + alpha2 * xiX);
+    let ndl = (oneMinusX - alpha2 * xiX) * invQ;
     if (ndl > 0.0) {
-      let s = clamp(textureSampleLevel(srcCube, srcSamp, L, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(64.0));
-      acc += s * ndl;
+      let phi = xiY * 6.283185307179586;
+      let sinTheta = alpha * 2.0 * sqrt(max(xiX * oneMinusX, 0.0)) * invQ;
+      let L = N * ndl + (T * cos(phi) + B * sin(phi)) * sinTheta;
+      let d = alpha2 * invQ;
+      let lod = max(log2(max(d, 1e-12)) + p.lodParam, 0.0);
+      acc += textureSampleLevel(srcCube, srcSamp, L, lod).rgb * ndl;
       totalW += ndl;
     }
   }
-  return vec4<f32>(acc / max(totalW, 1e-4), 1.0);
+  return vec4<f32>(acc / max(totalW, 1e-6), 1.0);
+}
+@fragment fn fs_ggx_integrate(inF: VsOut) -> @location(0) vec4<f32> {
+  let N = cubeDir(p.face, inF.uv);
+  let alpha = p.roughness * p.roughness;
+  let alpha2 = alpha * alpha;
+  let srcSize = max(p.sampleCount, 1u);
+  let texelSize = 2.0 / f32(srcSize);
+  var acc = vec3<f32>(0.0);
+  var totalW = 0.0;
+  for (var face: u32 = 0u; face < 3u; face = face + 1u) {
+    for (var y: u32 = 0u; y < srcSize; y = y + 1u) {
+      for (var x: u32 = 0u; x < srcSize; x = x + 1u) {
+        let uv = (vec2<f32>(f32(x), f32(y)) + vec2<f32>(0.5)) * texelSize - vec2<f32>(1.0);
+        var texelDir = vec3<f32>(uv.x, uv.y, 1.0);
+        if (face == 0u) { texelDir = vec3<f32>(1.0, uv.x, uv.y); }
+        else if (face == 1u) { texelDir = vec3<f32>(uv.x, 1.0, uv.y); }
+        let invDist = inverseSqrt(dot(uv, uv) + 1.0);
+        var ndl = dot(N, texelDir);
+        if (ndl < 0.0) { texelDir = -texelDir; }
+        ndl = abs(ndl) * invDist;
+        let d = alpha2 + 1.0 + (alpha2 - 1.0) * ndl;
+        let w = (ndl * invDist * invDist * invDist) / max(d * d, 1e-12);
+        acc += textureSampleLevel(srcCube, srcSamp, texelDir, p.lodParam).rgb * w;
+        totalW += w;
+      }
+    }
+  }
+  return vec4<f32>(acc / max(totalW, 1e-6), 1.0);
 }
 `;
 
@@ -516,6 +567,15 @@ export class CustomShaderManager {
     this._sharedWhiteCap = 0;
     this._frameEncoder = null;
     this._frameFlushQueued = false;
+    this._trackTimestamp = false;
+    this._tsQuerySet = null;
+    this._tsResolveBuf = null;
+    this._tsReadBuf = null;
+    this._tsMapping = false;
+    this._tsHasPending = false;
+    this._frameTsBeginWritten = false;
+    this._frameTsEndWritten = false;
+    this._lastGpuMs = 0;
     this._resolvedObcCache = new WeakMap(); // mat -> { ver, resolved } (invoke onBeforeCompile ONCE per material!)
     this._objectDraws = new Map(); // objKey -> ObjectDrawState
     this._textureCache = new Map(); // tex.id -> { version, texture, view, sampler, owned }
@@ -538,11 +598,15 @@ export class CustomShaderManager {
     this._mipCsDummy = null;
     this._mipCsDummyView = null;
     this._mipCsUbos = new Map();
+    this._mipCsNpotPipe = null;
+    this._mipCsNpotBgl = null;
+    this._mipCsNpotUbos = new Map();
     this._pmremCopyMod = null;
     this._pmremCopyPipes = new Map();
     this._pmremGgxBgl = null;
     this._pmremGgxMod = null;
     this._pmremGgxPipes = new Map();
+    this._pmremIntPipes = new Map();
     this._pmremUboBuf = null;
     this._lastShadowCastSig = '';
     this._frameShadowCastSig = '';
@@ -558,7 +622,10 @@ export class CustomShaderManager {
     this._uboRingCursor = 0;
     this._uboUploadedEnd = 0;
     this._uboRingGen = 1;
+    this._sharedFallbackGen = 1;
     this._retiredRingBufs = [];
+    this._pendingClearRecs = new Set();
+    this._readbackPool = new Map();
     this._overrideSunTex = null;
     this._overrideSunView = null;
     this._overrideSunSize = 0;
@@ -591,12 +658,71 @@ export class CustomShaderManager {
     return offset;
   }
 
+  setTrackTimestamp(enabled) {
+    const canTs = Boolean(enabled && this.device?.features?.has?.('timestamp-query') && typeof this.device?.createQuerySet === 'function');
+    this._trackTimestamp = canTs;
+    if (canTs && !this._tsQuerySet) {
+      this._tsQuerySet = this.device.createQuerySet({ type: 'timestamp', count: 2 });
+      this._tsResolveBuf = this.device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      this._tsReadBuf = this.device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+    }
+    return canTs;
+  }
+
+  hasTimestampResults() {
+    return Boolean(this._trackTimestamp && this._tsQuerySet);
+  }
+
+  async resolveTimestampMs() {
+    if (this.disposed || !this._trackTimestamp || !this._tsReadBuf) return this._lastGpuMs;
+    if (!this._tsHasPending || this._tsMapping) return this._lastGpuMs;
+    this._tsMapping = true;
+    this._tsHasPending = false;
+    try {
+      await this._tsReadBuf.mapAsync(GPUMapMode.READ);
+      if (!this.disposed) {
+        const range = new BigUint64Array(this._tsReadBuf.getMappedRange());
+        const t0 = range[0], t1 = range[1];
+        if (t1 >= t0) {
+          const dt = Number(t1 - t0) * 1e-6;
+          if (Number.isFinite(dt) && dt >= 0 && dt < 5000) this._lastGpuMs = dt;
+        }
+      }
+      try { this._tsReadBuf.unmap(); } catch {}
+    } catch {
+      // Ignore map abort on device loss / dispose
+    } finally {
+      this._tsMapping = false;
+    }
+    return this._lastGpuMs;
+  }
+
   _flushFrameEncoder(resetUbo = false) {
+    if (this._pendingClearRecs.size > 0) {
+      const enc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
+      for (const rec of this._pendingClearRecs) {
+        if (rec.pendingClear) this._flushPendingClear(rec, enc);
+      }
+      this._pendingClearRecs.clear();
+    }
     if (this._frameEncoder) {
       this._flushUboRing();
       const enc = this._frameEncoder;
       this._frameEncoder = null;
       this._frameFlushQueued = false;
+      if (this._frameTsBeginWritten && this._frameTsEndWritten && this._tsQuerySet && !this._tsMapping) {
+        enc.resolveQuerySet(this._tsQuerySet, 0, 2, this._tsResolveBuf, 0);
+        enc.copyBufferToBuffer(this._tsResolveBuf, 0, this._tsReadBuf, 0, 16);
+        this._tsHasPending = true;
+      }
+      this._frameTsBeginWritten = false;
+      this._frameTsEndWritten = false;
       this.device.queue.submit([enc.finish()]);
     }
     if (resetUbo) {
@@ -619,6 +745,7 @@ export class CustomShaderManager {
         const f = new Float32Array(need >> 2);
         f.fill(1);
         this.device.queue.writeBuffer(this._sharedWhiteVBuf, 0, f);
+        this._sharedFallbackGen++;
       }
       return this._sharedWhiteVBuf;
     }
@@ -627,6 +754,7 @@ export class CustomShaderManager {
       this._sharedZeroCap = need;
       // WebGPU spec guarantees zero-initialized buffers -> ZERO CPU array alloc & ZERO writeBuffer upload!
       this._sharedZeroVBuf = this.device.createBuffer({ size: need, usage: GPUBufferUsage.VERTEX });
+      this._sharedFallbackGen++;
     }
     return this._sharedZeroVBuf;
   }
@@ -716,9 +844,14 @@ export class CustomShaderManager {
     }
     this._uboRingCursor = 0;
     this._uboUploadedEnd = 0;
+    this._frameRenderer = renderer;
+    this.prepareCameraLights(camera, sceneLightInfo);
+  }
+
+  /** Precompute view-space light directions & camera position once per render pass (main or offscreen RT). */
+  prepareCameraLights(camera, sceneLightInfo) {
     this._frameCamera = camera;
     this._frameLightInfo = sceneLightInfo;
-    this._frameRenderer = renderer;
     if (camera?.matrixWorld) _camPos.setFromMatrixPosition(camera.matrixWorld);
     else _camPos.set(0, 0, 0);
     if (sceneLightInfo && camera?.matrixWorldInverse) {
@@ -965,7 +1098,10 @@ export class CustomShaderManager {
     }
     const needsModelNormal = Boolean((normRes.uniformLayout ?? []).some((u) => u.name === 'modelNormalMatrix'));
     const needsNormalMat = Boolean((normRes.uniformLayout ?? []).some((u) => u.name === 'normalMatrix'));
+    const needsModelView = Boolean(needsNormalMat || (normRes.uniformLayout ?? []).some((u) => u.name === 'modelViewMatrix'));
+    const needsTime = Boolean((normRes.uniformLayout ?? []).some((u) => u.name === 'time'));
     const nodeUniforms = (normRes.uniformLayout ?? []).filter((u) => u.uniformNode);
+    const vInputLayouts = (res.vertexInputs ?? []).map((vi) => glslToVertexLayout(vi.glslType));
 
     return {
       ok: true,
@@ -982,6 +1118,9 @@ export class CustomShaderManager {
       nodeUniforms,
       needsModelNormal,
       needsNormalMat,
+      needsModelView,
+      needsTime,
+      vInputLayouts,
       vsModule,
       fsModule,
       group2Bgl,
@@ -996,15 +1135,19 @@ export class CustomShaderManager {
     const isQuadPass = Boolean(o.isQuadPass);
     const isDepthPass = Boolean(o.isDepthPass);
     const hasSunShadow = Boolean(o.hasSunShadow);
+    const isInstanced = Boolean(!isQuadPass && o.isInstanced);
+    const hasInstanceColor = Boolean(isInstanced && o.hasInstanceColor);
     const fogType = o.fogType || '';
     const envId = o.scene?.environment?.id ?? 0;
-    const key = `tsl:${mat.id}:${mat.version}:q${isQuadPass ? 1 : 0}:d${isDepthPass ? 1 : 0}:s${hasSunShadow ? 1 : 0}:f${fogType}:e${envId}`;
+    const key = `tsl:${mat.id}:${mat.version}:q${isQuadPass ? 1 : 0}:d${isDepthPass ? 1 : 0}:s${hasSunShadow ? 1 : 0}:i${isInstanced ? 1 : 0}:ic${hasInstanceColor ? 1 : 0}:f${fogType}:e${envId}`;
     const existing = this._compiledCache.get(key);
     if (existing) return existing;
     try {
       const res = compileNodeMaterial(mat, {
         isQuadPass,
         isDepthPass,
+        isInstanced,
+        hasInstanceColor,
         scene: o.scene ?? null,
         renderer: o.renderer ?? null,
         hasSunShadow,
@@ -1213,6 +1356,66 @@ export class CustomShaderManager {
     }
   }
 
+  _ensureMipComputeNpotResources() {
+    if (this._mipCsNpotPipe) return this._mipCsNpotPipe;
+    const d = this.device;
+    if (!this._mipSamp) {
+      this._mipSamp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+    }
+    const mod = d.createShaderModule({ code: MIP_COMPUTE_NPOT_WGSL });
+    this._mipCsNpotBgl = d.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      ],
+    });
+    this._mipCsNpotPipe = d.createComputePipeline({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [this._mipCsNpotBgl] }),
+      compute: { module: mod, entryPoint: 'cs_mip_npot' },
+    });
+    return this._mipCsNpotPipe;
+  }
+
+  _encodeMipmapsComputeNpotIntoPass(pass, texture, width, height, mipCount, cacheHolder, cacheSlot) {
+    if (mipCount <= 1) return;
+    const d = this.device;
+    let dispatches = cacheHolder ? cacheHolder[cacheSlot] : null;
+    if (!dispatches) {
+      dispatches = [];
+      let w = width, h = height;
+      for (let level = 1; level < mipCount; level++) {
+        w = Math.max(1, w >> 1);
+        h = Math.max(1, h >> 1);
+        const uKey = `${w}:${h}`;
+        let ubo = this._mipCsNpotUbos.get(uKey);
+        if (!ubo) {
+          ubo = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          d.queue.writeBuffer(ubo, 0, new Uint32Array([w, h, 0, 0]));
+          this._mipCsNpotUbos.set(uKey, ubo);
+        }
+        const srcView = texture.createView({ dimension: '2d', baseMipLevel: level - 1, mipLevelCount: 1 });
+        const dstView = texture.createView({ dimension: '2d', baseMipLevel: level, mipLevelCount: 1 });
+        const bg = d.createBindGroup({
+          layout: this._mipCsNpotBgl,
+          entries: [
+            { binding: 0, resource: srcView },
+            { binding: 1, resource: this._mipSamp },
+            { binding: 2, resource: dstView },
+            { binding: 3, resource: { buffer: ubo } },
+          ],
+        });
+        dispatches.push({ bg, gx: Math.ceil(w / 8), gy: Math.ceil(h / 8) });
+      }
+      if (cacheHolder) cacheHolder[cacheSlot] = dispatches;
+    }
+    for (let i = 0; i < dispatches.length; i++) {
+      pass.setBindGroup(0, dispatches[i].bg);
+      pass.dispatchWorkgroups(dispatches[i].gx, dispatches[i].gy, 1);
+    }
+  }
+
   _encodeMipmapsCompute(enc, texture, width, height, mipCount, cacheHolder, cacheSlot) {
     if (mipCount <= 1) return;
     const pipe = this._ensureMipComputeResources();
@@ -1304,10 +1507,10 @@ export class CustomShaderManager {
       if (!rtRec) rtRec = this._ensureRenderTargetGpu(rt);
       if (tex.isDepthTexture && rtRec?.depthView) {
         const cmpSamp = tex.compareFunction === GreaterEqualCompare ? this._samplerCmpGE : this._samplerCmp;
-        return { view: rtRec.depthView, sampler: cmpSamp, nonFiltering: true, isDepth: true };
+        return { view: rtRec.depthView, sampler: cmpSamp, nonFiltering: true, isDepth: true, viewGen: rtRec.rtGen };
       }
       if (rtRec?.isCube && rtRec.cubeView) {
-        return { view: rtRec.cubeView, sampler: this._makeSamplerForTexture(tex, true), nonFiltering: false };
+        return { view: rtRec.cubeView, sampler: this._makeSamplerForTexture(tex, true), nonFiltering: false, viewGen: rtRec.rtGen };
       }
       const idx = tex.userData._attachmentIndex ?? 0;
       if (rtRec?.colorViews?.[idx]) {
@@ -1315,7 +1518,8 @@ export class CustomShaderManager {
         const isF32 = fmt === 'r32float' || fmt === 'rg32float' || fmt === 'rgba32float';
         const isNonFilt = isF32 && !this.device.features?.has?.('float32-filterable');
         const samp = isNonFilt ? this._samplerNearest : this._makeSamplerForTexture(tex, false);
-        return { view: rtRec.colorViews[idx], sampler: samp, nonFiltering: isNonFilt };
+        const swapBit = rtRec.colorSwapBits ? (rtRec.colorSwapBits[idx] & 1) : 0;
+        return { view: rtRec.colorViews[idx], sampler: samp, nonFiltering: isNonFilt, viewGen: (rtRec.rtGen << 1) | swapBit };
       }
     }
     // ExternalTexture wrapping a raw GPUTexture
@@ -1323,6 +1527,7 @@ export class CustomShaderManager {
       let rec = this._textureCache.get(tex.id);
       if (!rec) {
         rec = {
+          mgr: this,
           version: tex.version,
           texture: tex.sourceTexture,
           view: tex.sourceTexture.createView({ dimension: tex.viewDimension || '2d' }),
@@ -1330,6 +1535,7 @@ export class CustomShaderManager {
           owned: false,
         };
         this._textureCache.set(tex.id, rec);
+        tex._g4TexRec = rec;
       }
       return rec;
     }
@@ -1431,6 +1637,7 @@ export class CustomShaderManager {
             );
           }
           rec = {
+            mgr: this,
             version: tex.version,
             texture: gTex,
             view: gTex.createView({ dimension: '2d' }),
@@ -1438,6 +1645,7 @@ export class CustomShaderManager {
             owned: true,
           };
           this._textureCache.set(tex.id, rec);
+          tex._g4TexRec = rec;
           tex._g4OnDispose = () => this.disposeTexture(tex);
           return rec;
         }
@@ -1533,7 +1741,11 @@ export class CustomShaderManager {
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
       });
       try {
-        d.queue.copyExternalImageToTexture({ source: img, flipY: Boolean(tex.flipY) }, { texture: gTex }, [w, h]);
+        d.queue.copyExternalImageToTexture(
+          { source: img, flipY: Boolean(tex.flipY) },
+          { texture: gTex, premultipliedAlpha: Boolean(tex.premultiplyAlpha) },
+          [w, h],
+        );
         if (mipCount > 1) this._generateMipmaps2D(gTex, mipCount, texFmt);
       } catch {
         gTex.destroy();
@@ -1543,6 +1755,7 @@ export class CustomShaderManager {
     if (!gTex) return null;
 
     rec = {
+      mgr: this,
       version: tex.version,
       viewGen: (rec?.viewGen ?? 0) + 1,
       w, h, depth, is3d, format,
@@ -1553,6 +1766,7 @@ export class CustomShaderManager {
       owned: true,
     };
     this._textureCache.set(tex.id, rec);
+    tex._g4TexRec = rec;
     tex._g4OnDispose = () => this.disposeTexture(tex);
     return rec;
   }
@@ -1603,8 +1817,27 @@ export class CustomShaderManager {
           ? Math.max(1, geom.instanceCount | 0)
           : 1;
 
+    // 0. Zero-alloc steady-state fast path for unchanged geometries & instanced buffers
+    const idxAttrFast = geom.index ?? null;
+    const instColFast = obj?.isInstancedMesh ? (obj.instanceColor ?? null) : null;
+    if (drawState._syncGeom === geom && drawState._syncComp === compiled
+      && drawState._syncVCount === vCount && drawState._syncICount === iCount
+      && drawState._syncIdxAttr === idxAttrFast
+      && (!idxAttrFast || (idxAttrFast.version | 0) === drawState._syncIdxVer)
+      && drawState._syncInstCol === instColFast
+      && drawState._syncFbGen === this._sharedFallbackGen) {
+      const wAttrs = drawState._syncWatchAttrs;
+      const wVers = drawState._syncWatchVers;
+      let clean = true;
+      for (let k = 0; k < wAttrs.length; k++) {
+        if ((wAttrs[k].version | 0) !== wVers[k]) { clean = false; break; }
+      }
+      if (clean) return;
+    }
+
     // 1. Shared vertex & index GPU buffers per BufferGeometry (eliminates duplicate uploads & string allocs across cloned meshes!)
     const vInputs = compiled.res.vertexInputs ?? [];
+    const vLayouts = compiled.vInputLayouts;
     let gSlot = drawState.gSlot;
     if (!gSlot || drawState.gGeomId !== geom.id || drawState.gCompiled !== compiled) {
       let vSig = compiled._vSig;
@@ -1622,17 +1855,20 @@ export class CustomShaderManager {
       drawState.gGeomId = geom.id;
       drawState.gCompiled = compiled;
     }
+    const watchAttrs = [];
     for (let i = 0; i < vInputs.length; i++) {
       const vi = vInputs[i];
       const attr = geom.attributes[vi.name] ?? (vi.name === 'uv1' ? geom.attributes.uv2 : null);
-      const layout = glslToVertexLayout(vi.glslType);
+      const layout = vLayouts ? vLayouts[i] : glslToVertexLayout(vi.glslType);
       const byteSize = Math.max(16, (vCount * layout.components * 4 + 3) & ~3);
       if (!attr) {
-        const fbBuf = this._ensureSharedFallbackVBuf(byteSize, vi.name === 'color');
+        const isWhite = vi.name === 'color';
+        const fbBuf = this._ensureSharedFallbackVBuf(byteSize, isWhite);
         const cur = gSlot.vertexBufs[i];
-        if (!cur || cur.buf !== fbBuf) gSlot.vertexBufs[i] = { verNum: -2, vCount, buf: fbBuf, shared: true };
+        if (!cur || cur.buf !== fbBuf) gSlot.vertexBufs[i] = { verNum: -2, vCount, buf: fbBuf, shared: true, isWhite };
         continue;
       }
+      watchAttrs.push(attr);
       const verNum = attr.version | 0;
       const slot = gSlot.vertexBufs[i];
       if (slot && slot.attr === attr && slot.verNum === verNum && slot.vCount === vCount) continue;
@@ -1729,15 +1965,19 @@ export class CustomShaderManager {
       for (const pa of compiled.res.vertexPullLayout.attributes) {
         if (pa.name === 'instanceMatrix' && obj.isInstancedMesh) {
           attrMap.instanceMatrix = obj.instanceMatrix;
+          watchAttrs.push(obj.instanceMatrix);
           pullVer += `|im:${obj.instanceMatrix.version}`;
         } else if (pa.name === 'instanceColor' && obj.isInstancedMesh && obj.instanceColor) {
           attrMap.instanceColor = obj.instanceColor;
+          watchAttrs.push(obj.instanceColor);
           pullVer += `|ic:${obj.instanceColor.version}`;
         } else if (geom.attributes[pa.name]) {
           attrMap[pa.name] = geom.attributes[pa.name];
+          watchAttrs.push(geom.attributes[pa.name]);
           pullVer += `|${pa.name}:${geom.attributes[pa.name].version}`;
         } else if (pa.ref?.array) {
           attrMap[pa.name] = pa.ref;
+          watchAttrs.push(pa.ref);
           pullVer += `|${pa.name}:${pa.ref.version ?? 0}`;
         }
       }
@@ -1748,30 +1988,77 @@ export class CustomShaderManager {
           try { drawState.pullBuf?.destroy(); } catch {}
           drawState.pullBuf = d.createBuffer({ size: byteSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
           drawState.group2Bg = null; // buffer replaced -> rebuild bindGroup
+          drawState.bgCache = null;
+          drawState.selfBgCache = null;
         }
         d.queue.writeBuffer(drawState.pullBuf, 0, packed);
         drawState.pullVer = pullVer;
       }
     }
+    const watchVers = new Int32Array(watchAttrs.length);
+    for (let k = 0; k < watchAttrs.length; k++) watchVers[k] = watchAttrs[k].version | 0;
+    drawState._syncGeom = geom;
+    drawState._syncComp = compiled;
+    drawState._syncVCount = vCount;
+    drawState._syncICount = iCount;
+    drawState._syncIdxAttr = idxAttrFast;
+    drawState._syncIdxVer = idxAttrFast ? (idxAttrFast.version | 0) : -1;
+    drawState._syncInstCol = instColFast;
+    drawState._syncFbGen = this._sharedFallbackGen;
+    drawState._syncWatchAttrs = watchAttrs;
+    drawState._syncWatchVers = watchVers;
   }
 
   _buildMergedUniformValues(obj, mat, shaderUniforms, camera, sceneLightInfo, compiled = null, renderer = null, targetRt = null, intoObj = _mergedOut) {
+    const out = intoObj;
+    // Ultra-fast path for TSL QuadMesh post-FX passes (skips matrix multiplies, normal matrices, lights & GLSL material props!)
+    if (compiled?.isQuadPass) {
+      out.modelMatrix = _idMat4;
+      out.modelWorldMatrix = _idMat4;
+      out.modelNormalMatrix = _idMat3;
+      out.viewMatrix = camera?.matrixWorldInverse ?? _idMat4;
+      out.projectionMatrix = camera?.projectionMatrix ?? _idMat4;
+      out.cameraPosition = _camPos;
+      out.cameraWorldMatrix = camera?.matrixWorld ?? _idMat4;
+      if (compiled.needsTime) {
+        out.time = renderer && typeof performance !== 'undefined' ? (performance.now() - renderer._bootTimeMs) * 0.001 : 0;
+      }
+      _screenSizeTmp[0] = targetRt ? targetRt.width : Math.max(1, Math.round((renderer?._width ?? 1280) * (renderer?._pixelRatio ?? 1)));
+      _screenSizeTmp[1] = targetRt ? targetRt.height : Math.max(1, Math.round((renderer?._height ?? 720) * (renderer?._pixelRatio ?? 1)));
+      out.screenSize = _screenSizeTmp;
+      const nu = compiled.nodeUniforms;
+      if (nu && nu.length > 0) {
+        for (let i = 0; i < nu.length; i++) {
+          const u = nu[i];
+          const rn = u.uniformNode;
+          if (rn.isMaterialReference && rn.propName) out[u.name] = mat[rn.propName];
+          else out[u.name] = (rn.value && typeof rn.value === 'object' && 'value' in rn.value) ? rn.value : rn;
+        }
+      }
+      return out;
+    }
+
     const mw = obj?.matrixWorld ?? _idMat4;
     const vw = camera?.matrixWorldInverse ?? _idMat4;
     const pr = camera?.projectionMatrix ?? _idMat4;
-    _mvMat.multiplyMatrices(vw, mw);
-    if (!compiled || compiled.needsNormalMat) _normMat.getNormalMatrix(_mvMat);
-    if (!compiled || compiled.needsModelNormal) _modelNormMat.getNormalMatrix(mw);
+    if (!compiled || compiled.needsModelView) {
+      _mvMat.multiplyMatrices(vw, mw);
+      if (!compiled || compiled.needsNormalMat) _normMat.getNormalMatrix(_mvMat);
+    }
+    const mwe = mw.elements;
+    const isIdUpper = mwe[0] === 1 && mwe[5] === 1 && mwe[10] === 1 && mwe[1] === 0 && mwe[2] === 0 && mwe[4] === 0 && mwe[6] === 0 && mwe[8] === 0 && mwe[9] === 0;
+    if (!compiled || compiled.needsModelNormal) {
+      if (!isIdUpper) _modelNormMat.getNormalMatrix(mw);
+    }
     if (camera !== this._frameCamera) {
       if (camera?.matrixWorld) _camPos.setFromMatrixPosition(camera.matrixWorld);
       else _camPos.set(0, 0, 0);
     }
 
-    const out = intoObj;
     // Built-in Three.js uniforms (GLSL Bridge & TSL NodeMaterial)
     out.modelMatrix = mw;
     out.modelWorldMatrix = mw;
-    out.modelNormalMatrix = _modelNormMat;
+    out.modelNormalMatrix = isIdUpper ? _idMat3 : _modelNormMat;
     out.viewMatrix = vw;
     out.modelViewMatrix = _mvMat;
     out.normalMatrix = _normMat;
@@ -1808,24 +2095,30 @@ export class CustomShaderManager {
 
     // 1. Copy ONLY the non-builtin uniforms actually referenced by this shader (ZERO Object.keys allocation!)
     const extraNames = compiled?.extraUniformNames;
-    if (extraNames && extraNames.length > 0) {
-      for (let i = 0; i < extraNames.length; i++) {
-        const k = extraNames[i];
-        if (mat.uniforms && k in mat.uniforms) out[k] = mat.uniforms[k];
-        else if (shaderUniforms && k in shaderUniforms) out[k] = shaderUniforms[k];
-        else out[k] = undefined;
+    if (!compiled?.isTsl) {
+      if (extraNames && extraNames.length > 0) {
+        for (let i = 0; i < extraNames.length; i++) {
+          const k = extraNames[i];
+          if (mat.uniforms && k in mat.uniforms) out[k] = mat.uniforms[k];
+          else if (shaderUniforms && k in shaderUniforms) out[k] = shaderUniforms[k];
+          else out[k] = undefined;
+        }
+      } else if (!compiled && shaderUniforms) {
+        for (const k of Object.keys(shaderUniforms)) out[k] = shaderUniforms[k];
       }
-    } else if (!compiled && shaderUniforms) {
-      for (const k of Object.keys(shaderUniforms)) out[k] = shaderUniforms[k];
     }
 
+    _screenSizeTmp[0] = targetRt ? targetRt.width : Math.max(1, Math.round((renderer?._width ?? 1280) * (renderer?._pixelRatio ?? 1)));
+    _screenSizeTmp[1] = targetRt ? targetRt.height : Math.max(1, Math.round((renderer?._height ?? 720) * (renderer?._pixelRatio ?? 1)));
+    out.screenSize = _screenSizeTmp;
+    out.uG4PointViewport = _screenSizeTmp;
+
     if (compiled?.isTsl) {
-      out.time = renderer && typeof performance !== 'undefined' ? (performance.now() - renderer._bootTimeMs) * 0.001 : 0;
-      _screenSizeTmp[0] = targetRt ? targetRt.width : Math.max(1, Math.round((renderer?._width ?? 1280) * (renderer?._pixelRatio ?? 1)));
-      _screenSizeTmp[1] = targetRt ? targetRt.height : Math.max(1, Math.round((renderer?._height ?? 720) * (renderer?._pixelRatio ?? 1)));
-      out.screenSize = _screenSizeTmp;
-      const sd = sceneLightInfo?.sunDir ?? [0.5, 0.8, 0.3];
-      const sc = sceneLightInfo?.sunColor ?? [1, 1, 1];
+      if (compiled.needsTime) {
+        out.time = renderer && typeof performance !== 'undefined' ? (performance.now() - renderer._bootTimeMs) * 0.001 : 0;
+      }
+      const sd = sceneLightInfo?.sunDir ?? _defaultSunDir;
+      const sc = sceneLightInfo?.sunColor ?? _defaultSunCol;
       const si = sceneLightInfo?.sunIntensity ?? 2.2;
       out.sunDir = sd;
       _sunColorTmp[0] = sc[0] * si; _sunColorTmp[1] = sc[1] * si; _sunColorTmp[2] = sc[2] * si;
@@ -1840,7 +2133,7 @@ export class CustomShaderManager {
         _emissiveTmp[2] = mat.emissive.b * ei;
         out.materialEmissive = _emissiveTmp;
       } else {
-        out.materialEmissive = [0, 0, 0];
+        out.materialEmissive = _zeroVec3;
       }
       out.materialEnvIntensity = (mat.envMapIntensity ?? 1.0) * (sceneLightInfo?.environmentIntensity ?? 1.0);
       const nu = compiled.nodeUniforms;
@@ -1855,13 +2148,8 @@ export class CustomShaderManager {
           }
         }
       }
-    }
-
-    // 2. Live standard material uniforms (zero array allocations!)
-    _screenSizeTmp[0] = targetRt ? targetRt.width : Math.max(1, Math.round((renderer?._width ?? 1280) * (renderer?._pixelRatio ?? 1)));
-    _screenSizeTmp[1] = targetRt ? targetRt.height : Math.max(1, Math.round((renderer?._height ?? 720) * (renderer?._pixelRatio ?? 1)));
-    out.uG4PointViewport = _screenSizeTmp;
-    if (!mat.isShaderMaterial && !mat.isRawShaderMaterial) {
+    } else if (!mat.isShaderMaterial && !mat.isRawShaderMaterial) {
+      // 2. Live standard material uniforms for GLSL-bridge materials (zero array allocations!)
       out.diffuse = mat.color ?? undefined;
       if (mat.emissive) {
         const ei = mat.emissiveIntensity ?? 1;
@@ -2007,13 +2295,22 @@ export class CustomShaderManager {
         const texObj = tb.texBox ? tb.texBox.tex : (tb.texRef ?? (entry && typeof entry === 'object' && 'value' in entry ? entry.value : entry));
         if (texObj?.isShadowSlice) continue;
         const tid = texObj?.id ?? 0;
-        const cachedUp = tid > 0 ? this._textureCache.get(tid) : null;
-        if (cachedUp && cachedUp.version !== (texObj.version ?? 0)) {
-          const prevGen = cachedUp.viewGen;
-          const up = this._uploadThreeTexture(texObj);
-          if (up && up.viewGen === prevGen && ids[i] === tid) continue;
+        let tver;
+        if ((texObj?.isRenderTargetTexture || texObj?.isDepthTexture) && texObj.userData?._renderTarget) {
+          const rtRec = this._rtCache.get(texObj.userData._renderTarget.id);
+          if (!rtRec) { clean = false; break; }
+          if (texObj.isDepthTexture || rtRec.isCube) tver = rtRec.rtGen;
+          else tver = (rtRec.rtGen << 1) | (rtRec.colorSwapBits ? (rtRec.colorSwapBits[texObj.userData._attachmentIndex ?? 0] & 1) : 0);
+        } else {
+          const fastRec = texObj?._g4TexRec;
+          const cachedUp = (fastRec && fastRec.mgr === this) ? fastRec : (tid > 0 ? this._textureCache.get(tid) : null);
+          if (cachedUp && cachedUp.version !== (texObj.version ?? 0)) {
+            const prevGen = cachedUp.viewGen;
+            const up = this._uploadThreeTexture(texObj);
+            if (up && up.viewGen === prevGen && ids[i] === tid) continue;
+          }
+          tver = cachedUp?.viewGen ?? (texObj?.version ?? 0);
         }
-        const tver = cachedUp?.viewGen ?? (texObj?.version ?? 0);
         if (ids[i] !== tid || vers[i] !== tver) { clean = false; break; }
       }
       if (clean) return uboOffset;
@@ -2087,14 +2384,18 @@ export class CustomShaderManager {
       const shTex = (!isDepthPass && obj?.receiveShadow && sunSh?.map?.depthTexture) ? sunSh.map.depthTexture : null;
       const fogType = sceneLightInfo?.fogType ?? null;
       const hasSunShadow = Boolean(shTex);
+      const isInstanced = Boolean(obj?.isInstancedMesh);
+      const hasInstanceColor = Boolean(isInstanced && obj?.instanceColor);
       if (!isDepthPass) {
         const hit = mat._g4TslHit;
-        if (hit && hit.mgr === this && hit.ver === mat.version && hit.sh === hasSunShadow && hit.shTex === shTex && hit.fog === fogType) {
+        if (hit && hit.mgr === this && hit.ver === mat.version && hit.sh === hasSunShadow && hit.shTex === shTex && hit.fog === fogType && hit.inst === isInstanced && hit.ic === hasInstanceColor) {
           return hit.res;
         }
         const compiled = this._getOrCompileTsl(mat, {
           isQuadPass: false,
           isDepthPass: false,
+          isInstanced,
+          hasInstanceColor,
           scene: sceneLightInfo?.scene ?? null,
           renderer,
           hasSunShadow,
@@ -2102,13 +2403,15 @@ export class CustomShaderManager {
           fogType,
         });
         const res = { compiledOrProm: compiled, shaderUniforms: null };
-        mat._g4TslHit = { mgr: this, ver: mat.version, sh: hasSunShadow, shTex, fog: fogType, res };
+        mat._g4TslHit = { mgr: this, ver: mat.version, sh: hasSunShadow, shTex, fog: fogType, inst: isInstanced, ic: hasInstanceColor, res };
         return res;
       }
       return {
         compiledOrProm: this._getOrCompileTsl(mat, {
           isQuadPass: false,
           isDepthPass: true,
+          isInstanced,
+          hasInstanceColor,
           scene: sceneLightInfo?.scene ?? null,
           renderer,
           hasSunShadow: false,
@@ -2462,6 +2765,14 @@ export class CustomShaderManager {
     }
     const view = ctx.getCurrentTexture().createView();
     const enc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
+    let tsWrites;
+    if (this._trackTimestamp && this._tsQuerySet && !this._tsMapping) {
+      tsWrites = this._frameTsBeginWritten
+        ? { querySet: this._tsQuerySet, endOfPassWriteIndex: 1 }
+        : { querySet: this._tsQuerySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 };
+      this._frameTsBeginWritten = true;
+      this._frameTsEndWritten = true;
+    }
     const pass = enc.beginRenderPass({
       colorAttachments: [{
         view,
@@ -2469,6 +2780,7 @@ export class CustomShaderManager {
         loadOp: 'clear',
         storeOp: 'store',
       }],
+      ...(tsWrites ? { timestampWrites: tsWrites } : {}),
     });
     pass.setBindGroup(0, this.emptyBg);
     pass.setBindGroup(1, this.emptyBg);
@@ -2536,6 +2848,14 @@ export class CustomShaderManager {
     const enc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
     const cc = renderer?._clearColor;
     const ca = renderer?._clearAlpha ?? 1;
+    let tsWrites;
+    if (this._trackTimestamp && this._tsQuerySet && !this._tsMapping) {
+      tsWrites = this._frameTsBeginWritten
+        ? { querySet: this._tsQuerySet, endOfPassWriteIndex: 1 }
+        : { querySet: this._tsQuerySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 };
+      this._frameTsBeginWritten = true;
+      this._frameTsEndWritten = true;
+    }
     const pass = enc.beginRenderPass({
       colorAttachments: [{
         view,
@@ -2543,6 +2863,7 @@ export class CustomShaderManager {
         loadOp: 'clear',
         storeOp: 'store',
       }],
+      ...(tsWrites ? { timestampWrites: tsWrites } : {}),
     });
     pass.setBindGroup(0, this.emptyBg);
     pass.setBindGroup(1, this.emptyBg);
@@ -2663,7 +2984,8 @@ export class CustomShaderManager {
       else pass.setBindGroup(2, drawState.group2Bg);
       if (drawState.vertexBufs !== lastVBufs) {
         for (let b = 0; b < drawState.vertexBufs.length; b++) {
-          pass.setVertexBuffer(b, drawState.vertexBufs[b].buf);
+          const vb = drawState.vertexBufs[b];
+          pass.setVertexBuffer(b, vb.shared ? (vb.isWhite ? this._sharedWhiteVBuf : this._sharedZeroVBuf) : vb.buf);
         }
         lastVBufs = drawState.vertexBufs;
       }
@@ -2749,11 +3071,12 @@ export class CustomShaderManager {
         frontFace: compiled.isFlipY ? 'cw' : 'ccw',
       });
       if (pipe !== lastPipe) { pass.setPipeline(pipe); lastPipe = pipe; }
-      if (compiled.hasUbo) pass.setBindGroup(2, drawState.group2Bg, [offsets[i]]);
+      if (compiled.hasUbo) { _dynOfs[0] = offsets[i]; pass.setBindGroup(2, drawState.group2Bg, _dynOfs); }
       else pass.setBindGroup(2, drawState.group2Bg);
       if (drawState.vertexBufs !== lastVBufs) {
         for (let b = 0; b < drawState.vertexBufs.length; b++) {
-          pass.setVertexBuffer(b, drawState.vertexBufs[b].buf);
+          const vb = drawState.vertexBufs[b];
+          pass.setVertexBuffer(b, vb.shared ? (vb.isWhite ? this._sharedWhiteVBuf : this._sharedZeroVBuf) : vb.buf);
         }
         lastVBufs = drawState.vertexBufs;
       }
@@ -2772,6 +3095,7 @@ export class CustomShaderManager {
 
   disposeTexture(tex) {
     if (!tex) return;
+    if (tex._g4TexRec?.mgr === this) tex._g4TexRec = null;
     const rec = this._textureCache.get(tex.id);
     if (!rec) return;
     this._textureCache.delete(tex.id);
@@ -2785,6 +3109,7 @@ export class CustomShaderManager {
     if (!rt) return;
     const rec = this._rtCache.get(rt.id);
     if (!rec) return;
+    if (rec.pendingClear) { rec.pendingClear = null; this._pendingClearRecs.delete(rec); }
     if (this._frameEncoder) this._flushFrameEncoder(false);
     this._rtCache.delete(rt.id);
     this._destroyRtRec(rec);
@@ -2838,13 +3163,14 @@ export class CustomShaderManager {
     const colorComputeMip = [];
     for (let i = 0; i < count; i++) {
       const fmt = rtTextureGpuFormat(rt.textures[i], d);
-      const useCsMip = !isCube && mipLevels > 1 && isPow2 && fmt === 'rgba16float';
-      colorComputeMip.push(useCsMip);
+      // 1 = pow2 4-mip workgroup compute shader; 2 = non-pow2 bilinear compute shader (rgba16float baseline STORAGE_BINDING!)
+      const csMipMode = (!isCube && mipLevels > 1 && fmt === 'rgba16float') ? (isPow2 ? 1 : 2) : 0;
+      colorComputeMip.push(csMipMode);
       const tex = d.createTexture({
         size: [w, h, isCube ? 6 : 1],
         mipLevelCount: mipLevels,
         format: fmt,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | (useCsMip ? GPUTextureUsage.STORAGE_BINDING : 0),
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | (csMipMode ? GPUTextureUsage.STORAGE_BINDING : 0),
       });
       colorFormats.push(fmt);
       colorTextures.push(tex);
@@ -2891,10 +3217,13 @@ export class CustomShaderManager {
     }
     rec = {
       width: w, height: h, samples, colorFormats, colorComputeMip, colorTextures, colorViews, colorMip0Views,
-      msaaColorTextures, msaaColorViews, readColorTextures: new Array(count).fill(null), readColorViews: new Array(count).fill(null),
+      msaaColorTextures, msaaColorViews,
+      readColorTextures: new Array(count).fill(null), readColorViews: new Array(count).fill(null),
+      readColorMip0Views: new Array(count).fill(null), colorSwapBits: new Uint8Array(count),
       depthTexture, depthView, msaaDepthTexture, msaaDepthView, readDepthTexture: null, readDepthView: null,
       isCube, cubeView, faceViews, mipLevels, mipCaches: new Array(Math.max(1, count)).fill(null), depthResolveBg: null,
-      rtGen: (rec?.rtGen ?? 0) + 1, initialized: false, isGlFlipY: false,
+      rtFmtKey: `${colorFormats.join(',')}|s${samples}`,
+      rtGen: (rec?.rtGen ?? 0) + 1, initialized: false, isGlFlipY: false, pendingClear: null,
     };
     this._rtCache.set(rt.id, rec);
     rt._g4OnDispose = () => this.disposeRenderTarget(rt);
@@ -2904,43 +3233,79 @@ export class CustomShaderManager {
     return rec;
   }
 
-  /** Explicitly clear an offscreen RenderTarget (color and/or depth), batched into the active frame command encoder! */
-  clearRenderTarget(rt, clearColor, clearAlpha = 1, clearColorFlag = true, clearDepthFlag = true, activeCubeFace = 0, reversedDepth = false) {
-    if (this.disposed || !rt) return;
-    const rec = this._ensureRenderTargetGpu(rt);
-    const enc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
-    if (!rec.isCube && !this._frameFlushQueued) {
-      this._frameFlushQueued = true;
-      queueMicrotask(() => { if (!this.disposed && this._frameEncoder) this._flushFrameEncoder(false); });
-    }
-    const face = Math.max(0, Math.min(5, activeCubeFace | 0));
-    const cv = { r: clearColor?.r ?? 0, g: clearColor?.g ?? 0, b: clearColor?.b ?? 0, a: clearAlpha };
+  _flushPendingClear(rec, enc) {
+    const pc = rec?.pendingClear;
+    if (!pc) return;
+    rec.pendingClear = null;
+    this._pendingClearRecs.delete(rec);
+    const cv = { r: pc.r, g: pc.g, b: pc.b, a: pc.a };
     const colorAttachments = [];
     if (rec.colorTextures.length > 0) {
-      if (rec.isCube && rec.faceViews) {
-        colorAttachments.push({ view: rec.faceViews[face], clearValue: cv, loadOp: clearColorFlag ? 'clear' : 'load', storeOp: 'store' });
-      } else {
-        for (let i = 0; i < rec.colorTextures.length; i++) {
-          if (rec.samples > 1) {
-            colorAttachments.push({
-              view: rec.msaaColorViews[i],
-              resolveTarget: rec.colorMip0Views[i],
-              clearValue: cv,
-              loadOp: clearColorFlag ? 'clear' : 'load',
-              storeOp: 'store',
-            });
-          } else {
-            colorAttachments.push({
-              view: rec.colorMip0Views[i],
-              clearValue: cv,
-              loadOp: clearColorFlag ? 'clear' : 'load',
-              storeOp: 'store',
-            });
-          }
+      for (let i = 0; i < rec.colorTextures.length; i++) {
+        if (rec.samples > 1) {
+          colorAttachments.push({
+            view: rec.msaaColorViews[i],
+            resolveTarget: rec.colorMip0Views[i],
+            clearValue: cv,
+            loadOp: pc.color ? 'clear' : 'load',
+            storeOp: 'store',
+          });
+        } else {
+          colorAttachments.push({
+            view: rec.colorMip0Views[i],
+            clearValue: cv,
+            loadOp: pc.color ? 'clear' : 'load',
+            storeOp: 'store',
+          });
         }
       }
     }
     const dView = rec.samples > 1 ? rec.msaaDepthView : rec.depthView;
+    const dClear = pc.reversedDepth ? 0.0 : 1.0;
+    const pass = enc.beginRenderPass({
+      colorAttachments,
+      ...(dView ? {
+        depthStencilAttachment: { view: dView, depthClearValue: dClear, depthLoadOp: (pc.depth || !rec.initialized) ? 'clear' : 'load', depthStoreOp: 'store' },
+      } : {}),
+    });
+    pass.end();
+    if (pc.depth && rec.samples > 1 && rec.depthView) {
+      const dp = enc.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: { view: rec.depthView, depthClearValue: dClear, depthLoadOp: 'clear', depthStoreOp: 'store' },
+      });
+      dp.end();
+    }
+    rec.initialized = true;
+  }
+
+  /** Explicitly clear an offscreen RenderTarget (color and/or depth). Non-cube clears are deferred and folded into the next render pass's loadOp='clear' to avoid redundant MSAA clear+reload bandwidth! */
+  clearRenderTarget(rt, clearColor, clearAlpha = 1, clearColorFlag = true, clearDepthFlag = true, activeCubeFace = 0, reversedDepth = false) {
+    if (this.disposed || !rt) return;
+    const rec = this._ensureRenderTargetGpu(rt);
+    if (!rec.isCube) {
+      const r = clearColor?.r ?? 0, g = clearColor?.g ?? 0, b = clearColor?.b ?? 0;
+      if (rec.pendingClear) {
+        if (clearColorFlag) { rec.pendingClear.color = true; rec.pendingClear.r = r; rec.pendingClear.g = g; rec.pendingClear.b = b; rec.pendingClear.a = clearAlpha; }
+        if (clearDepthFlag) { rec.pendingClear.depth = true; rec.pendingClear.reversedDepth = Boolean(reversedDepth); }
+      } else {
+        rec.pendingClear = { color: Boolean(clearColorFlag), depth: Boolean(clearDepthFlag), r, g, b, a: clearAlpha, reversedDepth: Boolean(reversedDepth) };
+      }
+      this._pendingClearRecs.add(rec);
+      if (!this._frameFlushQueued) {
+        this._frameFlushQueued = true;
+        queueMicrotask(() => { if (!this.disposed && (this._frameEncoder || this._pendingClearRecs.size > 0)) this._flushFrameEncoder(false); });
+      }
+      return;
+    }
+    const enc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
+    const face = Math.max(0, Math.min(5, activeCubeFace | 0));
+    const cv = { r: clearColor?.r ?? 0, g: clearColor?.g ?? 0, b: clearColor?.b ?? 0, a: clearAlpha };
+    const colorAttachments = [];
+    if (rec.colorTextures.length > 0 && rec.faceViews) {
+      colorAttachments.push({ view: rec.faceViews[face], clearValue: cv, loadOp: clearColorFlag ? 'clear' : 'load', storeOp: 'store' });
+    }
+    const dView = rec.depthView;
     const dClear = reversedDepth ? 0.0 : 1.0;
     const pass = enc.beginRenderPass({
       colorAttachments,
@@ -2949,13 +3314,6 @@ export class CustomShaderManager {
       } : {}),
     });
     pass.end();
-    if (clearDepthFlag && rec.samples > 1 && rec.depthView) {
-      const dp = enc.beginRenderPass({
-        colorAttachments: [],
-        depthStencilAttachment: { view: rec.depthView, depthClearValue: dClear, depthLoadOp: 'clear', depthStoreOp: 'store' },
-      });
-      dp.end();
-    }
     rec.initialized = true;
   }
 
@@ -3009,17 +3367,34 @@ export class CustomShaderManager {
       ggxPipe = d.createRenderPipeline({
         layout: d.createPipelineLayout({ bindGroupLayouts: [this._pmremGgxBgl] }),
         vertex: { module: this._pmremGgxMod, entryPoint: 'vs_pmrem' },
-        fragment: { module: this._pmremGgxMod, entryPoint: 'fs_ggx_prefilter', targets: [{ format: fmt }] },
+        fragment: { module: this._pmremGgxMod, entryPoint: 'fs_ggx_fis', targets: [{ format: fmt }] },
       });
       this._pmremGgxPipes.set(fmt, ggxPipe);
     }
+    let intPipe = this._pmremIntPipes.get(fmt);
+    if (!intPipe) {
+      intPipe = d.createRenderPipeline({
+        layout: d.createPipelineLayout({ bindGroupLayouts: [this._pmremGgxBgl] }),
+        vertex: { module: this._pmremGgxMod, entryPoint: 'vs_pmrem' },
+        fragment: { module: this._pmremGgxMod, entryPoint: 'fs_ggx_integrate', targets: [{ format: fmt }] },
+      });
+      this._pmremIntPipes.set(fmt, intPipe);
+    }
 
     const enc = d.createCommandEncoder();
+    const size = Math.max(1, dstRec.width | 0);
     const mipCount = dstRec.mipLevels || 1;
-    // Pass 1: Copy all 6 faces -> dstTex mip 0 with horizontal U-flip (right-handed CubeCamera -> standard WebGPU cubemap!)
+    const srcMipCount = mipCount > 1 ? (Math.floor(Math.log2(size)) + 1) : 1;
+    const srcMipCube = d.createTexture({
+      size: [size, size, 6],
+      mipLevelCount: srcMipCount,
+      format: fmt,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+    // Pass 1: Copy+U-flip all 6 faces of srcTex -> srcMipCube mip 0 (right-handed CubeCamera -> standard WebGPU cubemap!)
     for (let f = 0; f < 6; f++) {
       const srcFaceView = srcTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: f, arrayLayerCount: 1 });
-      const dstM0View = dstTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: f, arrayLayerCount: 1 });
+      const dstM0View = srcMipCube.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: f, arrayLayerCount: 1 });
       const bg0 = d.createBindGroup({
         layout: this._mipBgl,
         entries: [{ binding: 0, resource: srcFaceView }, { binding: 1, resource: this._mipSamp }],
@@ -3027,11 +3402,17 @@ export class CustomShaderManager {
       const p0 = enc.beginRenderPass({ colorAttachments: [{ view: dstM0View, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
       p0.setPipeline(copyPipe); p0.setBindGroup(0, bg0); p0.draw(3); p0.end();
     }
+    enc.copyTextureToTexture({ texture: srcMipCube, mipLevel: 0 }, { texture: dstTex, mipLevel: 0 }, [size, size, 6]);
 
-    // Pass 2: Seamless 6-face GGX Hemispherical Importance-Sampling prefilter for mips 1..mipCount-1
-    // Inverts Three.js roughnessToMip(r, maxLod) = maxLod * r * (2 - r) => r = 1 - sqrt(1 - m / maxLod)
+    // Pass 2: Build full source mipmap chain & prefilter matching Three.js r187 PMREMGenerator
+    // Sharp mips (lod <= maxLod - 3): 256-sample VNDF Filtered Importance Sampling; Rough mips: exact 16x16 all-texel integration!
     if (mipCount > 1) {
+      if (srcMipCount > 1) this._encodeMipmaps(enc, srcMipCube, srcMipCount, fmt, 6);
       const maxLod = Math.max(1, mipCount - 1);
+      const GGX_SAMPLES = 256;
+      const INTEGRATION_SIZE = Math.min(16, size);
+      const INTEGRATION_LEVELS = 3;
+      const sourceLod = Math.max(0, Math.log2(size / INTEGRATION_SIZE));
       const uboStaging = new ArrayBuffer(64 * 256);
       const u32 = new Uint32Array(uboStaging);
       const f32 = new Float32Array(uboStaging);
@@ -3039,39 +3420,44 @@ export class CustomShaderManager {
       const jobs = [];
       for (let m = 1; m < mipCount; m++) {
         const t = Math.min(1, m / maxLod);
-        const rough = Math.max(0.05, 1.0 - Math.sqrt(Math.max(0, 1.0 - t)));
-        const sampleCount = m === 1 ? 64 : m === 2 ? 96 : 128;
+        const rough = Math.max(0.0, 1.0 - Math.sqrt(Math.max(0, 1.0 - t)));
+        const useIntegrate = m > maxLod - INTEGRATION_LEVELS;
+        const sampleCount = useIntegrate ? INTEGRATION_SIZE : GGX_SAMPLES;
+        const lodParam = useIntegrate
+          ? sourceLod
+          : (rough > 0 ? Math.log2(size) + 0.5 * Math.log2(6 / (GGX_SAMPLES * Math.pow(rough, 4))) + 0.5 : 0);
         for (let f = 0; f < 6; f++) {
           const base = (slot * 256) >> 2;
           u32[base] = f;
           u32[base + 1] = sampleCount;
           f32[base + 2] = rough;
-          f32[base + 3] = 0;
-          jobs.push({ m, f, offset: slot * 256 });
+          f32[base + 3] = lodParam;
+          jobs.push({ m, f, offset: slot * 256, pipe: useIntegrate ? intPipe : ggxPipe });
           slot++;
         }
       }
       d.queue.writeBuffer(this._pmremUboBuf, 0, uboStaging, 0, slot * 256);
-      const srcCubeM0 = dstTex.createView({ dimension: 'cube', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 6 });
+      const srcCubeFull = srcMipCube.createView({ dimension: 'cube', baseMipLevel: 0, mipLevelCount: srcMipCount, baseArrayLayer: 0, arrayLayerCount: 6 });
       const ggxBg = d.createBindGroup({
         layout: this._pmremGgxBgl,
         entries: [
-          { binding: 0, resource: srcCubeM0 },
+          { binding: 0, resource: srcCubeFull },
           { binding: 1, resource: this._samplerClampLinear },
           { binding: 2, resource: { buffer: this._pmremUboBuf, offset: 0, size: 16 } },
         ],
       });
       for (let i = 0; i < jobs.length; i++) {
-        const { m, f, offset } = jobs[i];
+        const { m, f, offset, pipe } = jobs[i];
         const dstMipView = dstTex.createView({ dimension: '2d', baseMipLevel: m, mipLevelCount: 1, baseArrayLayer: f, arrayLayerCount: 1 });
         const pm = enc.beginRenderPass({ colorAttachments: [{ view: dstMipView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
-        pm.setPipeline(ggxPipe);
+        pm.setPipeline(pipe);
         pm.setBindGroup(0, ggxBg, [offset]);
         pm.draw(3);
         pm.end();
       }
     }
     d.queue.submit([enc.finish()]);
+    d.queue.onSubmittedWorkDone?.().then(() => { try { srcMipCube.destroy(); } catch {} });
     this._uboRingCursor = 0;
     this._uboUploadedEnd = 0;
     dstCubeRt.texture.version++;
@@ -3080,9 +3466,22 @@ export class CustomShaderManager {
   renderToRenderTarget(rt, drawItems, clearColor, clearAlpha = 1, activeCubeFace = 0, reversedDepth = false, clearOpts = null) {
     if (this.disposed || !rt) return;
     const rec = this._ensureRenderTargetGpu(rt);
-    // Sort opaque before transparent (and BackSide skyboxes last among opaques!), then by renderOrder
-    const ordered = drawItems.length > 1
-      ? [...drawItems].sort((a, b) => {
+    // Sort opaque before transparent (and BackSide skyboxes last among opaques!), then by renderOrder (skip sort if already ordered!)
+    let ordered = drawItems;
+    if (drawItems.length > 1) {
+      let sorted = true;
+      let prevKey = -1e15;
+      for (let i = 0; i < drawItems.length; i++) {
+        const m = drawItems[i].mat;
+        const k = (m?.transparent ? 2e9 : (m?.side === BackSide ? 1e9 : 0)) + (drawItems[i].renderOrder ?? 0);
+        if (k < prevKey) { sorted = false; break; }
+        prevKey = k;
+      }
+      if (!sorted) {
+        const scratch = this._rtOrderedScratch ?? (this._rtOrderedScratch = []);
+        scratch.length = drawItems.length;
+        for (let i = 0; i < drawItems.length; i++) scratch[i] = drawItems[i];
+        scratch.sort((a, b) => {
           const at = a.mat?.transparent ? 1 : 0;
           const bt = b.mat?.transparent ? 1 : 0;
           if (at !== bt) return at - bt;
@@ -3092,94 +3491,139 @@ export class CustomShaderManager {
             if (aSky !== bSky) return aSky - bSky;
           }
           return (a.renderOrder ?? 0) - (b.renderOrder ?? 0);
-        })
-      : drawItems;
+        });
+        ordered = scratch;
+      }
+    }
     const face = Math.max(0, Math.min(5, activeCubeFace | 0));
     const enc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
     if (!rec.isCube && !this._frameFlushQueued) {
       this._frameFlushQueued = true;
       queueMicrotask(() => { if (!this.disposed && this._frameEncoder) this._flushFrameEncoder(false); });
     }
+    // Flush any deferred clears on OTHER render targets before this pass potentially samples them!
+    if (this._pendingClearRecs.size > 0) {
+      for (const other of this._pendingClearRecs) {
+        if (other !== rec && other.pendingClear) this._flushPendingClear(other, enc);
+      }
+    }
 
-    // Detect self-sampling RT passes (e.g. Water sampling hdrRT.texture + hdrRT.depthTexture while drawing into hdrRT!)
-    const selfColorIds = new Map();
-    for (let i = 0; i < (rt.textures?.length ?? 0); i++) {
-      if (rt.textures[i]?.id) selfColorIds.set(rt.textures[i].id, i);
+    // Detect self-sampling RT passes (zero Map allocations in the common single-target non-self-sampling case!)
+    // For MSAA non-mipmapped RTs, resolve directly into an A/B twin texture (ZERO copyTextureToTexture!) and swap after pass.end().
+    const canPingPongMsaa = rec.samples > 1 && rec.mipLevels === 1 && !rec.isCube;
+    const texCount = rt.textures?.length ?? 0;
+    const selfColorId0 = texCount === 1 ? (rt.textures[0]?.id ?? -1) : -1;
+    let selfColorIds = null;
+    if (texCount > 1) {
+      selfColorIds = new Map();
+      for (let i = 0; i < texCount; i++) {
+        if (rt.textures[i]?.id) selfColorIds.set(rt.textures[i].id, i);
+      }
     }
     const selfDepthId = (rec.samples > 1) ? -1 : (rt.depthTexture?.id ?? -1);
     let copiedColorMask = 0;
+    let pingPongMask = 0;
     let copiedDepth = false;
-    const selfBgs = new Map();
-    for (let i = 0; i < ordered.length; i++) {
-      const item = ordered[i];
-      const ds = item?.drawState;
-      const ids = ds?.texIds;
-      if (!ids || !ds.resolvedTex) continue;
-      let needsRemap = false;
-      for (let t = 0; t < ids.length; t++) {
-        const tid = ids[t];
-        if (tid > 0 && (selfColorIds.has(tid) || tid === selfDepthId)) { needsRemap = true; break; }
-      }
-      if (!needsRemap) continue;
-      // Ensure snapshot read textures exist and are copied once per renderToRenderTarget pass!
-      for (let t = 0; t < ds.resolvedTex.length; t++) {
-        const tid = ids[t];
-        if (tid > 0 && selfColorIds.has(tid)) {
-          const ci = selfColorIds.get(tid);
-          if (!rec.readColorTextures[ci]) {
-            rec.readColorTextures[ci] = this.device.createTexture({
-              size: [rec.width, rec.height, 1],
-              format: rec.colorFormats[ci],
-              usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-            });
-            rec.readColorViews[ci] = rec.readColorTextures[ci].createView();
-          }
-          if (!(copiedColorMask & (1 << ci))) {
-            copiedColorMask |= (1 << ci);
-            enc.copyTextureToTexture({ texture: rec.colorTextures[ci], mipLevel: 0 }, { texture: rec.readColorTextures[ci], mipLevel: 0 }, [rec.width, rec.height, 1]);
-          }
-        } else if (tid > 0 && tid === selfDepthId && rec.depthTexture) {
-          if (!rec.readDepthTexture) {
-            rec.readDepthTexture = this.device.createTexture({
-              size: [rec.width, rec.height, 1],
-              format: 'depth32float',
-              usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-            });
-            rec.readDepthView = rec.readDepthTexture.createView();
-          }
-          if (!copiedDepth) {
-            copiedDepth = true;
-            enc.copyTextureToTexture({ texture: rec.depthTexture }, { texture: rec.readDepthTexture }, [rec.width, rec.height, 1]);
-          }
-        }
-      }
-      const selfKey = `${rt.id}:${rec.rtGen}:${ds.bgKey ?? ''}`;
-      let sBg = ds.selfBgCache?.get(selfKey);
-      if (!sBg) {
-        const entries = [];
-        if (item.compiled.hasUbo) entries.push({ binding: item.compiled.res.uniformBinding?.binding ?? 0, resource: { buffer: this._uboRingBuf, offset: 0, size: item.compiled.uboSize } });
-        if (item.compiled.res.vertexPullLayout) entries.push({ binding: item.compiled.res.vertexPullLayout.binding ?? 1, resource: { buffer: ds.pullBuf } });
-        for (let t = 0; t < ds.resolvedTex.length; t++) {
-          const { tb, view, sampler } = ds.resolvedTex[t];
+    let selfBgs = null;
+    if (selfColorId0 > 0 || selfColorIds || selfDepthId > 0) {
+      for (let i = 0; i < ordered.length; i++) {
+        const item = ordered[i];
+        const ds = item?.drawState;
+        const ids = ds?.texIds;
+        if (!ids || !ds.resolvedTex) continue;
+        let needsCopyRemap = false;
+        let touchesSelf = false;
+        for (let t = 0; t < ids.length; t++) {
           const tid = ids[t];
-          let useView = view;
-          if (tid > 0 && selfColorIds.has(tid)) useView = rec.readColorViews[selfColorIds.get(tid)];
-          else if (tid > 0 && tid === selfDepthId && rec.readDepthView) useView = rec.readDepthView;
-          entries.push({ binding: tb.textureBinding, resource: useView });
-          if (tb.needsSampler && tb.samplerBinding !== undefined && tb.samplerBinding !== null) entries.push({ binding: tb.samplerBinding, resource: sampler });
+          if (tid > 0 && (tid === selfColorId0 || tid === selfDepthId || (selfColorIds && selfColorIds.has(tid)))) {
+            touchesSelf = true;
+            if (!canPingPongMsaa || tid === selfDepthId) { needsCopyRemap = true; break; }
+          }
         }
-        sBg = this.device.createBindGroup({ layout: item.compiled.group2Bgl, entries });
-        if (!ds.selfBgCache) ds.selfBgCache = new Map();
-        if (ds.selfBgCache.size >= 8) ds.selfBgCache.clear();
-        ds.selfBgCache.set(selfKey, sBg);
+        if (!touchesSelf) continue;
+        if (rec.pendingClear) this._flushPendingClear(rec, enc);
+        // Ensure ping-pong resolve twin or snapshot read textures exist
+        for (let t = 0; t < ds.resolvedTex.length; t++) {
+          const tid = ids[t];
+          const ci = tid > 0 ? (tid === selfColorId0 ? 0 : (selfColorIds ? (selfColorIds.get(tid) ?? -1) : -1)) : -1;
+          if (ci >= 0) {
+            if (canPingPongMsaa) {
+              if (!rec.readColorTextures[ci]) {
+                const twin = this.device.createTexture({
+                  size: [rec.width, rec.height, 1],
+                  format: rec.colorFormats[ci],
+                  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+                });
+                rec.readColorTextures[ci] = twin;
+                rec.readColorViews[ci] = twin.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1 });
+                rec.readColorMip0Views[ci] = twin.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1 });
+              }
+              pingPongMask |= (1 << ci);
+            } else {
+              if (!rec.readColorTextures[ci]) {
+                rec.readColorTextures[ci] = this.device.createTexture({
+                  size: [rec.width, rec.height, 1],
+                  format: rec.colorFormats[ci],
+                  usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                });
+                rec.readColorViews[ci] = rec.readColorTextures[ci].createView();
+              }
+              if (!(copiedColorMask & (1 << ci))) {
+                copiedColorMask |= (1 << ci);
+                enc.copyTextureToTexture({ texture: rec.colorTextures[ci], mipLevel: 0 }, { texture: rec.readColorTextures[ci], mipLevel: 0 }, [rec.width, rec.height, 1]);
+              }
+            }
+          } else if (tid > 0 && tid === selfDepthId && rec.depthTexture) {
+            if (!rec.readDepthTexture) {
+              rec.readDepthTexture = this.device.createTexture({
+                size: [rec.width, rec.height, 1],
+                format: 'depth32float',
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+              });
+              rec.readDepthView = rec.readDepthTexture.createView();
+            }
+            if (!copiedDepth) {
+              copiedDepth = true;
+              enc.copyTextureToTexture({ texture: rec.depthTexture }, { texture: rec.readDepthTexture }, [rec.width, rec.height, 1]);
+            }
+          }
+        }
+        if (!needsCopyRemap) continue;
+        const selfKey = `${rt.id}:${rec.rtGen}:${this._uboRingGen}:${ds.bgKey ?? ''}`;
+        let sBg = ds.selfBgCache?.get(selfKey);
+        if (!sBg) {
+          const entries = [];
+          if (item.compiled.hasUbo) entries.push({ binding: item.compiled.res.uniformBinding?.binding ?? 0, resource: { buffer: this._uboRingBuf, offset: 0, size: item.compiled.uboSize } });
+          if (item.compiled.res.vertexPullLayout) entries.push({ binding: item.compiled.res.vertexPullLayout.binding ?? 1, resource: { buffer: ds.pullBuf } });
+          for (let t = 0; t < ds.resolvedTex.length; t++) {
+            const { tb, view, sampler } = ds.resolvedTex[t];
+            const tid = ids[t];
+            let useView = view;
+            const ci = tid > 0 ? (tid === selfColorId0 ? 0 : (selfColorIds ? (selfColorIds.get(tid) ?? -1) : -1)) : -1;
+            if (ci >= 0 && !canPingPongMsaa) useView = rec.readColorViews[ci];
+            else if (tid > 0 && tid === selfDepthId && rec.readDepthView) useView = rec.readDepthView;
+            entries.push({ binding: tb.textureBinding, resource: useView });
+            if (tb.needsSampler && tb.samplerBinding !== undefined && tb.samplerBinding !== null) entries.push({ binding: tb.samplerBinding, resource: sampler });
+          }
+          sBg = this.device.createBindGroup({ layout: item.compiled.group2Bgl, entries });
+          if (!ds.selfBgCache) ds.selfBgCache = new Map();
+          if (ds.selfBgCache.size >= 8) ds.selfBgCache.clear();
+          ds.selfBgCache.set(selfKey, sBg);
+        }
+        if (!selfBgs) selfBgs = new Map();
+        selfBgs.set(i, sBg);
       }
-      selfBgs.set(i, sBg);
     }
 
+    // Consume any deferred pendingClear on this target and fold it straight into loadOp='clear'!
+    const pc = rec.pendingClear;
+    if (pc) { rec.pendingClear = null; this._pendingClearRecs.delete(rec); }
     const doAutoClear = clearOpts ? Boolean(clearOpts.autoClear) : true;
-    const clearColorOp = (!rec.initialized || (doAutoClear && (clearOpts?.autoClearColor !== false))) ? 'clear' : 'load';
-    const clearDepthOp = (!rec.initialized || (doAutoClear && (clearOpts?.autoClearDepth !== false))) ? 'clear' : 'load';
-    const cv = { r: clearColor?.r ?? 0, g: clearColor?.g ?? 0, b: clearColor?.b ?? 0, a: clearAlpha };
+    const clearColorOp = (!rec.initialized || pc?.color || (doAutoClear && (clearOpts?.autoClearColor !== false))) ? 'clear' : 'load';
+    const clearDepthOp = (!rec.initialized || pc?.depth || (doAutoClear && (clearOpts?.autoClearDepth !== false))) ? 'clear' : 'load';
+    const cv = pc?.color
+      ? { r: pc.r, g: pc.g, b: pc.b, a: pc.a }
+      : { r: clearColor?.r ?? 0, g: clearColor?.g ?? 0, b: clearColor?.b ?? 0, a: clearAlpha };
 
     const colorAttachments = [];
     if (rec.isCube && rec.faceViews) {
@@ -3189,7 +3633,7 @@ export class CustomShaderManager {
         if (rec.samples > 1) {
           colorAttachments.push({
             view: rec.msaaColorViews[i],
-            resolveTarget: rec.colorMip0Views[i],
+            resolveTarget: (pingPongMask & (1 << i)) ? rec.readColorMip0Views[i] : rec.colorMip0Views[i],
             clearValue: cv,
             loadOp: clearColorOp,
             storeOp: 'store',
@@ -3205,16 +3649,22 @@ export class CustomShaderManager {
       }
     }
     const dView = rec.samples > 1 ? rec.msaaDepthView : rec.depthView;
+    let tsWrites;
+    if (!rec.isCube && this._trackTimestamp && this._tsQuerySet && !this._tsMapping && !this._frameTsBeginWritten) {
+      tsWrites = { querySet: this._tsQuerySet, beginningOfPassWriteIndex: 0 };
+      this._frameTsBeginWritten = true;
+    }
     const pass = enc.beginRenderPass({
       colorAttachments,
       ...(dView ? {
         depthStencilAttachment: { view: dView, depthClearValue: reversedDepth ? 0.0 : 1.0, depthLoadOp: clearDepthOp, depthStoreOp: 'store' },
       } : {}),
+      ...(tsWrites ? { timestampWrites: tsWrites } : {}),
     });
     pass.setBindGroup(0, this.emptyBg);
     pass.setBindGroup(1, this.emptyBg);
     const defaultDepthCmp = reversedDepth ? 'greater-equal' : 'less-equal';
-    const rtFmtKey = `${rec.colorFormats.join(',')}|s${rec.samples}`;
+    const rtFmtKey = rec.rtFmtKey ?? (rec.rtFmtKey = `${rec.colorFormats.join(',')}|s${rec.samples}`);
     const rtHasDepth = Boolean(dView);
     let lastPipe = null;
     let lastVBufs = null;
@@ -3225,7 +3675,7 @@ export class CustomShaderManager {
       const ds = item?.drawState;
       if (!ds?.group2Bg) continue;
       if (item.compiled.isFlipY) sawFlipY = true;
-      if (!selfBgs.has(i) && ds.ringGen !== this._uboRingGen) {
+      if ((!selfBgs || !selfBgs.has(i)) && ds.ringGen !== this._uboRingGen) {
         const entries = [];
         if (item.compiled.hasUbo) entries.push({ binding: item.compiled.res.uniformBinding?.binding ?? 0, resource: { buffer: this._uboRingBuf, offset: 0, size: item.compiled.uboSize } });
         if (item.compiled.res.vertexPullLayout) entries.push({ binding: item.compiled.res.vertexPullLayout.binding ?? 1, resource: { buffer: ds.pullBuf } });
@@ -3258,12 +3708,13 @@ export class CustomShaderManager {
         ds.rtPipeComp = item.compiled;
       }
       if (pipe !== lastPipe) { pass.setPipeline(pipe); lastPipe = pipe; }
-      const bg = selfBgs.get(i) ?? ds.group2Bg;
+      const bg = (selfBgs ? selfBgs.get(i) : null) ?? ds.group2Bg;
       if (item.compiled.hasUbo) { _dynOfs[0] = item.uboOffset ?? 0; pass.setBindGroup(2, bg, _dynOfs); }
       else pass.setBindGroup(2, bg);
       if (ds.vertexBufs !== lastVBufs) {
         for (let b = 0; b < ds.vertexBufs.length; b++) {
-          pass.setVertexBuffer(b, ds.vertexBufs[b].buf);
+          const vb = ds.vertexBufs[b];
+          pass.setVertexBuffer(b, vb.shared ? (vb.isWhite ? this._sharedWhiteVBuf : this._sharedZeroVBuf) : vb.buf);
         }
         lastVBufs = ds.vertexBufs;
       }
@@ -3280,9 +3731,28 @@ export class CustomShaderManager {
     rec.initialized = true;
     if (sawFlipY) rec.isGlFlipY = true;
 
+    // Complete zero-copy A/B resolve ping-pong swap so downstream passes sample the freshly resolved texture!
+    if (pingPongMask !== 0) {
+      for (let i = 0; i < rec.colorTextures.length; i++) {
+        if (!(pingPongMask & (1 << i))) continue;
+        const tmpT = rec.colorTextures[i]; rec.colorTextures[i] = rec.readColorTextures[i]; rec.readColorTextures[i] = tmpT;
+        const tmpV = rec.colorViews[i]; rec.colorViews[i] = rec.readColorViews[i]; rec.readColorViews[i] = tmpV;
+        const tmpM = rec.colorMip0Views[i]; rec.colorMip0Views[i] = rec.readColorMip0Views[i]; rec.readColorMip0Views[i] = tmpM;
+        rec.colorSwapBits[i] ^= 1;
+      }
+    }
+
     // Resolve MSAA depth -> single-sampled depthTexture when resolveDepthBuffer !== false
-    if (rec.samples > 1 && rec.msaaDepthView && rec.depthView && rt.resolveDepthBuffer !== false) {
-      this._encodeResolveMsaaDepth(enc, rec.msaaDepthView, rec.depthView, rec);
+    if (rec.samples > 1 && rec.msaaDepthView && rec.depthView) {
+      if (rt.resolveDepthBuffer !== false) {
+        this._encodeResolveMsaaDepth(enc, rec.msaaDepthView, rec.depthView, rec);
+      } else if (pc?.depth) {
+        const dp = enc.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: { view: rec.depthView, depthClearValue: reversedDepth ? 0.0 : 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+        });
+        dp.end();
+      }
     }
 
     // Generate mipmaps automatically for 2D & Cube RenderTargets when enabled!
@@ -3293,17 +3763,21 @@ export class CustomShaderManager {
         }
       } else {
         let csPass = null;
+        let csPassPipe = null;
         for (let i = 0; i < rec.colorTextures.length; i++) {
           if (rt.textures[i]?.generateMipmaps) {
-            if (rec.colorComputeMip?.[i]) {
-              if (!csPass) {
-                const pipe = this._ensureMipComputeResources();
-                csPass = enc.beginComputePass();
-                csPass.setPipeline(pipe);
+            const csMode = rec.colorComputeMip?.[i] || 0;
+            if (csMode === 1 || csMode === 2) {
+              const pipe = csMode === 1 ? this._ensureMipComputeResources() : this._ensureMipComputeNpotResources();
+              if (!csPass) csPass = enc.beginComputePass();
+              if (csPassPipe !== pipe) { csPass.setPipeline(pipe); csPassPipe = pipe; }
+              if (csMode === 1) {
+                this._encodeMipmapsComputeIntoPass(csPass, rec.colorTextures[i], rec.width, rec.height, rec.mipLevels, rec.mipCaches, i);
+              } else {
+                this._encodeMipmapsComputeNpotIntoPass(csPass, rec.colorTextures[i], rec.width, rec.height, rec.mipLevels, rec.mipCaches, i);
               }
-              this._encodeMipmapsComputeIntoPass(csPass, rec.colorTextures[i], rec.width, rec.height, rec.mipLevels, rec.mipCaches, i);
             } else {
-              if (csPass) { csPass.end(); csPass = null; }
+              if (csPass) { csPass.end(); csPass = null; csPassPipe = null; }
               this._encodeMipmaps(enc, rec.colorTextures[i], rec.mipLevels, rec.colorFormats[i], 1, rec.mipCaches, i);
             }
           }
@@ -3318,6 +3792,10 @@ export class CustomShaderManager {
   async readRenderTargetPixelsAsync(rt, x, y, width, height, buffer, attachmentIndex = 0) {
     if (!rt || !buffer) return buffer;
     const rec = this._rtCache.get(rt.id);
+    if (rec?.pendingClear) {
+      const cEnc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
+      this._flushPendingClear(rec, cEnc);
+    }
     const tex = rec?.colorTextures?.[attachmentIndex];
     if (!tex) {
       if (rt._cpuPixels) buffer.set(rt._cpuPixels.subarray(0, buffer.length));
@@ -3327,26 +3805,25 @@ export class CustomShaderManager {
     const fmt = rec.colorFormats[attachmentIndex] ?? 'rgba8unorm';
     const bpp = bytesPerPixelForFormat(fmt);
     const bytesPerRow = Math.ceil((width * bpp) / 256) * 256;
-    const staging = this.device.createBuffer({
-      size: bytesPerRow * height,
+    const byteSize = bytesPerRow * height;
+    let pool = this._readbackPool.get(byteSize);
+    let staging = pool && pool.length > 0 ? pool.pop() : this.device.createBuffer({
+      size: byteSize,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
+    let keepStaging = false;
     try {
       const originY = rec.isGlFlipY ? (y | 0) : Math.max(0, rec.height - y - height);
-      const batched = Boolean(this._frameEncoder);
-      const enc = this._frameEncoder ?? this.device.createCommandEncoder();
+      const enc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
       enc.copyTextureToBuffer(
         { texture: tex, origin: [x | 0, originY | 0, 0] },
         { buffer: staging, bytesPerRow, rowsPerImage: height },
         [width | 0, height | 0, 1],
       );
-      if (batched) {
-        // Defer mapAsync until after the end-of-frame single queue.submit() (zero mid-frame flush!)
-        await Promise.resolve();
-        if (!this.disposed && this._frameEncoder) this._flushFrameEncoder(false);
-      } else {
-        this.device.queue.submit([enc.finish()]);
-      }
+      // Submit the render + copy immediately (matching WebGL2 readRenderTargetPixelsAsync's immediate
+      // gl.flush() + fenceSync) so GPU->CPU readbacks execute mid-frame without stalling behind later
+      // scene passes and resolve cleanly before end-of-frame fences.
+      this._flushFrameEncoder(false);
       await staging.mapAsync(GPUMapMode.READ);
       const mapped = new Uint8Array(staging.getMappedRange());
       const dstBytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
@@ -3360,8 +3837,16 @@ export class CustomShaderManager {
         }
       }
       staging.unmap();
+      keepStaging = !this.disposed;
     } finally {
-      staging.destroy();
+      if (keepStaging) {
+        let curPool = this._readbackPool.get(byteSize);
+        if (!curPool) { curPool = []; this._readbackPool.set(byteSize, curPool); }
+        if (curPool.length < 4) curPool.push(staging);
+        else { try { staging.destroy(); } catch {} }
+      } else {
+        try { staging.destroy(); } catch {}
+      }
     }
     return buffer;
   }
@@ -3429,6 +3914,10 @@ export class CustomShaderManager {
       try { t?.destroy(); } catch {}
     }
     try { this._uboRingBuf?.destroy(); } catch {}
+    try { this._tsQuerySet?.destroy(); } catch {}
+    try { this._tsResolveBuf?.destroy(); } catch {}
+    try { this._tsReadBuf?.destroy(); } catch {}
+    this._tsQuerySet = this._tsResolveBuf = this._tsReadBuf = null;
     try { this._pmremUboBuf?.destroy(); } catch {}
     this._pmremUboBuf = null;
     try { this._overrideSunTex?.destroy(); } catch {}
@@ -3436,6 +3925,17 @@ export class CustomShaderManager {
     this._overrideSunView = null;
     for (const b of this._retiredRingBufs) { try { b?.destroy(); } catch {} }
     this._retiredRingBufs.length = 0;
+    this._pendingClearRecs.clear();
+    for (const u of this._mipCsUbos.values()) { try { u?.destroy(); } catch {} }
+    this._mipCsUbos.clear();
+    for (const u of this._mipCsNpotUbos.values()) { try { u?.destroy(); } catch {} }
+    this._mipCsNpotUbos.clear();
+    try { this._mipCsDummy?.destroy(); } catch {}
+    this._mipCsDummy = null;
+    for (const list of this._readbackPool.values()) {
+      for (const b of list) { try { b?.destroy(); } catch {} }
+    }
+    this._readbackPool.clear();
     try { this.g4Renderer?.removeCustomPass?.('__three_bridge_custom_opaque__'); } catch {}
     try { this.g4Renderer?.removeCustomPass?.('__three_bridge_custom_transparent__'); } catch {}
     try { this.g4Renderer?.removeCustomPass?.('__three_bridge_custom_shadow__'); } catch {}

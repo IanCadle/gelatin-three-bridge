@@ -5,8 +5,358 @@ const WASM_URL = new URL('../dist/gelatin_glsl_bridge.wasm', import.meta.url);
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+export const GLSL_BRIDGE_CACHE_VERSION = 'g4-wgsl-v1';
+const STORAGE_PREFIX = `${GLSL_BRIDGE_CACHE_VERSION}:`;
+const STORAGE_INDEX_KEY = `${GLSL_BRIDGE_CACHE_VERSION}:__index__`;
+const MAX_MEM_CACHE_ENTRIES = 256;
+const MAX_STORAGE_CACHE_ENTRIES = 64;
+const MAX_STORAGE_ENTRY_CHARS = 131072; // 128 KB per cached compiled shader
+
 let _bridgePromise = null;
 let _bridgeInstance = null;
+
+const _memCache = new Map();
+const _inFlightCompiles = new Map();
+const _cacheStats = {
+  memHits: 0,
+  storageHits: 0,
+  dedupHits: 0,
+  misses: 0,
+};
+
+function getPersistentStorage() {
+  if (typeof globalThis === 'undefined') return null;
+  for (const name of ['localStorage', 'sessionStorage']) {
+    try {
+      const store = globalThis[name];
+      if (store && typeof store.getItem === 'function' && typeof store.setItem === 'function') {
+        return store;
+      }
+    } catch {
+      /* storage blocked (e.g. opaque origin or private mode) */
+    }
+  }
+  return null;
+}
+
+function hashState() {
+  return { h1: 0x811c9dc5, h2: 0x9e3779b9, len: 0 };
+}
+
+function hashFeedStr(st, str) {
+  let h1 = st.h1;
+  let h2 = st.h2;
+  let len = st.len;
+  const n = str.length;
+  for (let i = 0; i < n; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (c + (((len + i) & 255) << 1)) & 0xffff;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  // Field separator sentinel
+  h1 ^= 0x1f;
+  h1 = Math.imul(h1, 0x01000193) >>> 0;
+  h2 ^= 0x1f;
+  h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  st.h1 = h1;
+  st.h2 = h2;
+  st.len = len + n + 1;
+}
+
+function hashFinish(st) {
+  let h1 = st.h1 ^ (st.h1 >>> 16);
+  h1 = Math.imul(h1, 0x85ebca6b) >>> 0;
+  let h2 = st.h2 ^ (st.h2 >>> 13);
+  h2 = Math.imul(h2, 0xc2b2ae35) >>> 0;
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}_${st.len.toString(36)}`;
+}
+
+const INCLUDE_RE = /#include\s+<([^>\s]+)>/g;
+
+/**
+ * Transitively retain only the `#include <chunk>` entries actually referenced by `vertexGlsl` or `fragmentGlsl`.
+ * Eliminates serializing ~26 KB of unused `ShaderChunk` entries into JSON / WASM on every compile!
+ */
+function collectUsedChunkNames(vertexGlsl, fragmentGlsl, chunks) {
+  if (!chunks || typeof chunks !== 'object') return null;
+  const queue = [];
+  const seen = new Set();
+  const scan = (src) => {
+    if (!src || typeof src !== 'string' || src.indexOf('#include') === -1) return;
+    INCLUDE_RE.lastIndex = 0;
+    let m;
+    while ((m = INCLUDE_RE.exec(src)) !== null) {
+      const name = m[1];
+      if (!seen.has(name) && Object.hasOwn(chunks, name)) {
+        seen.add(name);
+        queue.push(name);
+      }
+    }
+  };
+  scan(vertexGlsl);
+  scan(fragmentGlsl);
+  let qi = 0;
+  while (qi < queue.length) {
+    scan(chunks[queue[qi++]]);
+  }
+  if (queue.length > 1) queue.sort();
+  return queue;
+}
+
+function canonicalizeObject(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj;
+  const keys = Object.keys(obj);
+  if (keys.length <= 1) return obj;
+  keys.sort();
+  const out = {};
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    out[k] = obj[k];
+  }
+  return out;
+}
+
+/**
+ * Compute a deterministic versioned 64-bit content hash key without allocating full JSON on cache hits,
+ * plus a lazy `toJson()` builder that serializes only the transitively referenced `#include` chunks on misses.
+ */
+function prepareCompileRequest(request) {
+  if (typeof request === 'string') {
+    const st = hashState();
+    hashFeedStr(st, 'raw');
+    hashFeedStr(st, request);
+    return {
+      cacheKey: `${STORAGE_PREFIX}${hashFinish(st)}`,
+      toJson: () => request,
+    };
+  }
+  const vertexGlsl = request?.vertexGlsl ?? '';
+  const fragmentGlsl = request?.fragmentGlsl ?? '';
+  const usedChunkNames = request?.chunks ? collectUsedChunkNames(vertexGlsl, fragmentGlsl, request.chunks) : null;
+  const st = hashState();
+  hashFeedStr(st, vertexGlsl);
+  hashFeedStr(st, fragmentGlsl);
+  hashFeedStr(st, String(request?.glslVersion ?? '100'));
+  hashFeedStr(st, request?.reversedZ ? '1' : '0');
+  hashFeedStr(st, String(request?.remapVertexDepth ?? ''));
+  hashFeedStr(st, request?.isRawShaderMaterial ? '1' : '0');
+  hashFeedStr(st, request?.includeDebugGlsl ? '1' : '0');
+
+  if (request?.defines && typeof request.defines === 'object') {
+    const dKeys = Object.keys(request.defines);
+    if (dKeys.length > 1) dKeys.sort();
+    for (let i = 0; i < dKeys.length; i++) {
+      const k = dKeys[i];
+      hashFeedStr(st, k);
+      hashFeedStr(st, String(request.defines[k]));
+    }
+  }
+  hashFeedStr(st, '|c|');
+  if (usedChunkNames && usedChunkNames.length > 0) {
+    for (let i = 0; i < usedChunkNames.length; i++) {
+      const k = usedChunkNames[i];
+      hashFeedStr(st, k);
+      hashFeedStr(st, String(request.chunks[k] ?? ''));
+    }
+  }
+  hashFeedStr(st, '|a|');
+  if (request?.customAttributes?.length) {
+    for (let i = 0; i < request.customAttributes.length; i++) {
+      const a = request.customAttributes[i];
+      hashFeedStr(st, `${a.name}:${a.glslType}`);
+    }
+  }
+  hashFeedStr(st, '|i|');
+  if (request?.instancedAttributes?.length) {
+    for (let i = 0; i < request.instancedAttributes.length; i++) {
+      const a = request.instancedAttributes[i];
+      hashFeedStr(st, `${a.name}:${a.glslType}:${a.divisor ?? 1}`);
+    }
+  }
+  hashFeedStr(st, '|n|');
+  if (request?.nonFilteringTextures?.length) {
+    const nf = request.nonFilteringTextures.length > 1
+      ? [...request.nonFilteringTextures].sort()
+      : request.nonFilteringTextures;
+    for (let i = 0; i < nf.length; i++) hashFeedStr(st, String(nf[i]));
+  }
+
+  const cacheKey = `${STORAGE_PREFIX}${hashFinish(st)}`;
+  let _cachedJson = null;
+  const toJson = () => {
+    if (_cachedJson !== null) return _cachedJson;
+    let prunedChunks;
+    if (usedChunkNames && usedChunkNames.length > 0) {
+      prunedChunks = {};
+      for (let i = 0; i < usedChunkNames.length; i++) {
+        const k = usedChunkNames[i];
+        prunedChunks[k] = request.chunks[k];
+      }
+    }
+    const canonical = {
+      vertexGlsl,
+      fragmentGlsl,
+      ...(request?.glslVersion !== undefined ? { glslVersion: request.glslVersion } : {}),
+      ...(request?.defines ? { defines: canonicalizeObject(request.defines) } : {}),
+      ...(prunedChunks ? { chunks: prunedChunks } : {}),
+      ...(request?.customAttributes?.length ? { customAttributes: request.customAttributes } : {}),
+      ...(request?.instancedAttributes?.length ? { instancedAttributes: request.instancedAttributes } : {}),
+      ...(request?.reversedZ !== undefined ? { reversedZ: Boolean(request.reversedZ) } : {}),
+      ...(request?.remapVertexDepth !== undefined ? { remapVertexDepth: request.remapVertexDepth } : {}),
+      ...(request?.isRawShaderMaterial ? { isRawShaderMaterial: true } : {}),
+      ...(request?.nonFilteringTextures?.length ? { nonFilteringTextures: [...request.nonFilteringTextures].sort() } : {}),
+      ...(request?.includeDebugGlsl ? { includeDebugGlsl: true } : {}),
+    };
+    _cachedJson = JSON.stringify(canonical);
+    return _cachedJson;
+  };
+  return { cacheKey, toJson };
+}
+
+function memCacheSet(key, val) {
+  if (_memCache.has(key)) _memCache.delete(key);
+  _memCache.set(key, val);
+  if (_memCache.size > MAX_MEM_CACHE_ENTRIES) {
+    const oldest = _memCache.keys().next().value;
+    if (oldest !== undefined) _memCache.delete(oldest);
+  }
+}
+
+function readStorageCache(key) {
+  const store = getPersistentStorage();
+  if (!store) return null;
+  try {
+    const raw = store.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.ok === true && typeof parsed.vertexWgsl === 'string' && typeof parsed.fragmentWgsl === 'string') {
+      return parsed;
+    }
+  } catch {
+    /* ignore malformed or inaccessible storage entry */
+  }
+  return null;
+}
+
+function writeStorageCache(key, res) {
+  if (!res || res.ok !== true) return;
+  const store = getPersistentStorage();
+  if (!store) return;
+  try {
+    const payload = JSON.stringify(res);
+    if (payload.length > MAX_STORAGE_ENTRY_CHARS) return;
+
+    let idx = [];
+    try {
+      const rawIdx = store.getItem(STORAGE_INDEX_KEY);
+      if (rawIdx) {
+        const parsed = JSON.parse(rawIdx);
+        if (Array.isArray(parsed)) idx = parsed;
+      }
+    } catch {
+      idx = [];
+    }
+
+    const pos = idx.indexOf(key);
+    if (pos !== -1) idx.splice(pos, 1);
+    idx.push(key);
+    while (idx.length > MAX_STORAGE_CACHE_ENTRIES) {
+      const evictKey = idx.shift();
+      try { store.removeItem(evictKey); } catch { /* ignore storage removal errors */ }
+    }
+
+    try {
+      store.setItem(key, payload);
+      store.setItem(STORAGE_INDEX_KEY, JSON.stringify(idx));
+    } catch {
+      // QuotaExceededError: evict half the oldest cached shaders and retry once
+      const dropCount = Math.max(1, idx.length >> 1);
+      for (let i = 0; i < dropCount && idx.length > 1; i++) {
+        const evictKey = idx.shift();
+        try { store.removeItem(evictKey); } catch { /* ignore */ }
+      }
+      try {
+        store.setItem(key, payload);
+        store.setItem(STORAGE_INDEX_KEY, JSON.stringify(idx));
+      } catch {
+        /* persistent storage full or unavailable; in-memory cache still holds result */
+      }
+    }
+  } catch {
+    /* persistent storage unavailable */
+  }
+}
+
+function lookupCachedCompile(cacheKey, allowStorage = true) {
+  const mem = _memCache.get(cacheKey);
+  if (mem) {
+    _cacheStats.memHits++;
+    return mem;
+  }
+  if (allowStorage) {
+    const persisted = readStorageCache(cacheKey);
+    if (persisted) {
+      memCacheSet(cacheKey, persisted);
+      _cacheStats.storageHits++;
+      return persisted;
+    }
+  }
+  return null;
+}
+
+/** Return GLSL->WGSL cache telemetry counters. */
+export function getGlslBridgeCacheStats() {
+  let storageEntries = 0;
+  const store = getPersistentStorage();
+  if (store) {
+    try {
+      const rawIdx = store.getItem(STORAGE_INDEX_KEY);
+      if (rawIdx) {
+        const parsed = JSON.parse(rawIdx);
+        if (Array.isArray(parsed)) storageEntries = parsed.length;
+      }
+    } catch {
+      storageEntries = 0;
+    }
+  }
+  return {
+    ..._cacheStats,
+    memSize: _memCache.size,
+    storageEntries,
+  };
+}
+
+/** Clear in-memory (and optional persistent storage) compiled WGSL cache entries and reset stats. */
+export function clearGlslBridgeCache({ storage = true } = {}) {
+  _memCache.clear();
+  _inFlightCompiles.clear();
+  _cacheStats.memHits = 0;
+  _cacheStats.storageHits = 0;
+  _cacheStats.dedupHits = 0;
+  _cacheStats.misses = 0;
+  if (storage) {
+    const store = getPersistentStorage();
+    if (store) {
+      try {
+        const rawIdx = store.getItem(STORAGE_INDEX_KEY);
+        if (rawIdx) {
+          const parsed = JSON.parse(rawIdx);
+          if (Array.isArray(parsed)) {
+            for (const k of parsed) {
+              try { store.removeItem(k); } catch { /* ignore */ }
+            }
+          }
+        }
+        store.removeItem(STORAGE_INDEX_KEY);
+      } catch {
+        /* ignore storage clear errors */
+      }
+    }
+  }
+}
 
 async function fetchWasmBytes(customUrl) {
   const url = customUrl ?? WASM_URL;
@@ -24,8 +374,28 @@ async function fetchWasmBytes(customUrl) {
   return new Uint8Array(await resp.arrayBuffer());
 }
 
-function invokeCompileSync(exports, request) {
-  const jsonIn = typeof request === 'string' ? request : JSON.stringify(request);
+async function instantiateBridgeWasm(opts) {
+  if (opts.wasmBytes) {
+    const bytes = opts.wasmBytes instanceof Uint8Array ? opts.wasmBytes : new Uint8Array(opts.wasmBytes);
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    return instance;
+  }
+  const url = opts.wasmUrl ?? WASM_URL;
+  const isNodeFile = typeof process !== 'undefined' && process.versions?.node && url.protocol === 'file:';
+  if (!isNodeFile && typeof WebAssembly.instantiateStreaming === 'function' && typeof fetch === 'function') {
+    try {
+      const { instance } = await WebAssembly.instantiateStreaming(fetch(url), {});
+      return instance;
+    } catch {
+      /* fall back to arrayBuffer() when MIME type is not application/wasm */
+    }
+  }
+  const bytes = await fetchWasmBytes(url);
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  return instance;
+}
+
+function invokeCompileJsonSync(exports, jsonIn) {
   const inBytes = textEncoder.encode(jsonIn);
   const inPtr = exports.alloc(inBytes.length);
   try {
@@ -39,6 +409,23 @@ function invokeCompileSync(exports, request) {
   } finally {
     exports.dealloc(inPtr, inBytes.length);
   }
+}
+
+function compileWithCacheSync(exports, request, opts = {}) {
+  const useCache = opts.cache !== false && opts.noCache !== true;
+  const allowStorage = useCache && opts.persistCache !== false;
+  const { cacheKey, toJson } = prepareCompileRequest(request);
+  if (useCache) {
+    const hit = lookupCachedCompile(cacheKey, allowStorage);
+    if (hit) return hit;
+  }
+  _cacheStats.misses++;
+  const res = invokeCompileJsonSync(exports, toJson());
+  if (useCache && res?.ok === true) {
+    memCacheSet(cacheKey, res);
+    if (allowStorage) writeStorageCache(cacheKey, res);
+  }
+  return res;
 }
 
 function invokeValidateWgslSync(exports, wgsl) {
@@ -56,39 +443,40 @@ function invokeValidateWgslSync(exports, wgsl) {
 }
 
 /**
- * Load and instantiate `dist/gelatin_glsl_bridge.wasm` (singleton, cached).
+ * Load and instantiate `dist/gelatin_glsl_bridge.wasm` (singleton, cached, streaming in browsers).
  * @param {{ wasmBytes?: Uint8Array | ArrayBuffer, wasmUrl?: URL }} [opts]
  */
 export async function loadGlslBridge(opts = {}) {
-  if (_bridgeInstance && !opts.wasmBytes && !opts.wasmUrl) {
+  const isDefault = !opts.wasmBytes && !opts.wasmUrl;
+  if (_bridgeInstance && isDefault) {
     return _bridgeInstance;
   }
-  if (_bridgePromise && !opts.wasmBytes && !opts.wasmUrl) {
+  if (_bridgePromise && isDefault) {
     return _bridgePromise;
   }
   const p = (async () => {
-    const bytes = opts.wasmBytes
-      ? (opts.wasmBytes instanceof Uint8Array ? opts.wasmBytes : new Uint8Array(opts.wasmBytes))
-      : await fetchWasmBytes(opts.wasmUrl);
-    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const instance = await instantiateBridgeWasm(opts);
     const exports = instance.exports;
     const api = {
       exports,
       memory: exports.memory,
-      compileGlslToWgsl(request) {
-        return invokeCompileSync(exports, request);
+      compileGlslToWgsl(request, compileOpts) {
+        return compileWithCacheSync(exports, request, isDefault ? compileOpts : { cache: false, ...compileOpts });
       },
       validateWgsl(wgsl) {
         return invokeValidateWgslSync(exports, wgsl);
       },
     };
-    if (!opts.wasmBytes && !opts.wasmUrl) {
+    if (isDefault) {
       _bridgeInstance = api;
     }
     return api;
   })();
-  if (!opts.wasmBytes && !opts.wasmUrl) {
+  if (isDefault) {
     _bridgePromise = p;
+    p.catch(() => {
+      if (_bridgePromise === p) _bridgePromise = null;
+    });
   }
   return p;
 }
@@ -110,26 +498,84 @@ export function validateWgslSync(wgsl) {
 
 /**
  * Compile GLSL 100 / 300 es vertex & fragment shaders into validated WebGPU 1.0 WGSL
- * with std140 UBO layout, separated texture/sampler bindings, and SSBO vertex-pulling manifest.
+ * with std140 UBO layout, separated texture/sampler bindings, SSBO vertex-pulling manifest,
+ * and 2-tier content-hashed WGSL caching (in-memory + browser localStorage/sessionStorage).
  */
-export async function compileGlslToWgsl(request, opts) {
-  const bridge = await loadGlslBridge(opts);
-  return bridge.compileGlslToWgsl(request);
-}
+export async function compileGlslToWgsl(request, opts = {}) {
+  const isDefault = !opts?.wasmBytes && !opts?.wasmUrl;
+  const useCache = isDefault && opts?.cache !== false && opts?.noCache !== true;
+  const allowStorage = useCache && opts?.persistCache !== false;
+  if (useCache) {
+    const { cacheKey, toJson } = prepareCompileRequest(request);
+    const hit = lookupCachedCompile(cacheKey, allowStorage);
+    if (hit) return hit;
 
-/** Synchronous GLSL->WGSL compile once WASM has finished loading (returns null if still loading). */
-export function tryCompileGlslToWgslSync(request) {
-  return _bridgeInstance ? _bridgeInstance.compileGlslToWgsl(request) : null;
+    const inflight = _inFlightCompiles.get(cacheKey);
+    if (inflight) {
+      _cacheStats.dedupHits++;
+      return inflight;
+    }
+
+    const p = (async () => {
+      const bridge = await loadGlslBridge();
+      // Re-check cache in case a synchronous compile finished while awaiting WASM load
+      const hitAfterLoad = lookupCachedCompile(cacheKey, false);
+      if (hitAfterLoad) return hitAfterLoad;
+      _cacheStats.misses++;
+      const res = invokeCompileJsonSync(bridge.exports, toJson());
+      if (res?.ok === true) {
+        memCacheSet(cacheKey, res);
+        if (allowStorage) writeStorageCache(cacheKey, res);
+      }
+      return res;
+    })();
+    _inFlightCompiles.set(cacheKey, p);
+    p.finally(() => {
+      if (_inFlightCompiles.get(cacheKey) === p) _inFlightCompiles.delete(cacheKey);
+    });
+    return p;
+  }
+
+  const bridge = await loadGlslBridge(opts);
+  return bridge.compileGlslToWgsl(request, { cache: false });
 }
 
 /**
- * Synchronous variant — requires `await loadGlslBridge()` to have completed once at startup.
+ * Synchronous GLSL->WGSL compile: checks content-hashed in-memory & browser persistent WGSL cache
+ * first (returning instantly even before WASM finishes loading!), otherwise compiles synchronously if WASM is ready.
  */
-export function compileGlslToWgslSync(request) {
+export function tryCompileGlslToWgslSync(request, opts = {}) {
+  const useCache = opts?.cache !== false && opts?.noCache !== true;
+  const allowStorage = useCache && opts?.persistCache !== false;
+  if (useCache) {
+    const { cacheKey, toJson } = prepareCompileRequest(request);
+    const hit = lookupCachedCompile(cacheKey, allowStorage);
+    if (hit) return hit;
+    if (!_bridgeInstance) return null;
+    _cacheStats.misses++;
+    const res = invokeCompileJsonSync(_bridgeInstance.exports, toJson());
+    if (res?.ok === true) {
+      memCacheSet(cacheKey, res);
+      if (allowStorage) writeStorageCache(cacheKey, res);
+    }
+    return res;
+  }
+  return _bridgeInstance ? _bridgeInstance.compileGlslToWgsl(request, opts) : null;
+}
+
+/**
+ * Synchronous variant — returns immediately from cache when warm, otherwise requires `await loadGlslBridge()`.
+ */
+export function compileGlslToWgslSync(request, opts = {}) {
+  const useCache = opts?.cache !== false && opts?.noCache !== true;
+  if (useCache) {
+    const cached = tryCompileGlslToWgslSync(request, opts);
+    if (cached) return cached;
+  }
   if (!_bridgeInstance) {
     throw new Error('[gelatin-glsl-bridge] WASM not loaded yet; await loadGlslBridge() first.');
   }
-  return _bridgeInstance.compileGlslToWgsl(request);
+  return _bridgeInstance.compileGlslToWgsl(request, opts);
 }
 
 // ============================================================================

@@ -5,9 +5,14 @@ import {
   loadGlslBridge,
   compileGlslToWgsl,
   compileGlslToWgslSync,
+  tryCompileGlslToWgslSync,
+  getGlslBridgeCacheStats,
+  clearGlslBridgeCache,
+  GLSL_BRIDGE_CACHE_VERSION,
   packUniformsToUbo,
   packVertexPullBuffer,
 } from '../src/glsl-bridge-loader.mjs';
+import { ShaderChunk, ShaderLib } from '../src/shader-chunks.mjs';
 
 test('WASM loads cleanly via static bundler-safe URL and compiles GLSL 100 ShaderMaterial + live JS getter UBO packing', async () => {
   const loaderSrc = fs.readFileSync(new URL('../src/glsl-bridge-loader.mjs', import.meta.url), 'utf8');
@@ -290,4 +295,153 @@ test('WASM legalizes post-discard texture2D and recovers cleanly after syntax er
   assert.ok(good.legalizerReport.legalizedNonUniformSamples >= 1);
   assert.ok(good.legalizerReport.gradientHoistedSamples >= 1);
   assert.match(good.fragmentWgsl, /textureSampleGrad/);
+});
+
+test('ShadowMaterial compiles cleanly in Naga 31.0.1 with normalBias = 0, normalBias > 0 (USE_SHADOW_NORMAL_BIAS), and instancing', async () => {
+  await loadGlslBridge();
+  clearGlslBridgeCache();
+
+  // Control: normalBias = 0 (USE_SHADOWMAP without USE_SHADOW_NORMAL_BIAS)
+  const noBias = compileGlslToWgslSync({
+    vertexGlsl: ShaderLib.shadow.vertexShader,
+    fragmentGlsl: ShaderLib.shadow.fragmentShader,
+    defines: { USE_SHADOWMAP: 1, NUM_DIR_LIGHT_SHADOWS: 1 },
+    chunks: { ...ShaderChunk },
+  });
+  assert.equal(noBias.ok, true, noBias.error);
+  assert.equal(noBias.legalizerReport.wgslRoundTripValidated, true);
+
+  // ProcThreeTree Studio regression: normalBias > 0 (USE_SHADOW_NORMAL_BIAS enabled!)
+  const withBias = compileGlslToWgslSync({
+    vertexGlsl: ShaderLib.shadow.vertexShader,
+    fragmentGlsl: ShaderLib.shadow.fragmentShader,
+    defines: { USE_SHADOWMAP: 1, NUM_DIR_LIGHT_SHADOWS: 1, USE_SHADOW_NORMAL_BIAS: 1, USE_FOG: 1, FOG_EXP2: 1 },
+    chunks: { ...ShaderChunk },
+  });
+  assert.equal(withBias.ok, true, withBias.error);
+  assert.equal(withBias.legalizerReport.wgslRoundTripValidated, true);
+  assert.ok(withBias.vertexInputs.some((vi) => vi.name === 'normal'), 'ShadowMaterial vertex must declare normal input');
+  assert.match(withBias.vertexWgsl, /g4ShNrmLen/);
+
+  // Instanced ShadowMaterial with USE_SHADOW_NORMAL_BIAS
+  const withInstBias = compileGlslToWgslSync({
+    vertexGlsl: ShaderLib.shadow.vertexShader,
+    fragmentGlsl: ShaderLib.shadow.fragmentShader,
+    defines: { USE_SHADOWMAP: 1, NUM_DIR_LIGHT_SHADOWS: 1, USE_SHADOW_NORMAL_BIAS: 1, USE_INSTANCING: 1 },
+    chunks: { ...ShaderChunk },
+    instancedAttributes: [{ name: 'instanceMatrix', glslType: 'mat4', divisor: 1 }],
+  });
+  assert.equal(withInstBias.ok, true, withInstBias.error);
+  assert.equal(withInstBias.legalizerReport.wgslRoundTripValidated, true);
+});
+
+test('ALL 11 built-in ShaderLib materials compile cleanly in Naga 31.0.1 with USE_SHADOW_NORMAL_BIAS & instancing', async () => {
+  await loadGlslBridge();
+  for (const [name, lib] of Object.entries(ShaderLib)) {
+    for (const instanced of [false, true]) {
+      const defines = {
+        USE_SHADOWMAP: 1,
+        NUM_DIR_LIGHT_SHADOWS: 1,
+        NUM_DIR_LIGHTS: 1,
+        USE_SHADOW_NORMAL_BIAS: 1,
+        ...(instanced ? { USE_INSTANCING: 1 } : {}),
+      };
+      const res = compileGlslToWgslSync({
+        vertexGlsl: lib.vertexShader,
+        fragmentGlsl: lib.fragmentShader,
+        defines,
+        chunks: { ...ShaderChunk },
+        instancedAttributes: instanced ? [{ name: 'instanceMatrix', glslType: 'mat4', divisor: 1 }] : [],
+      });
+      assert.equal(res.ok, true, `ShaderLib.${name} (instanced=${instanced}) failed Naga compile: ${res.error}`);
+      assert.equal(res.legalizerReport.wgslRoundTripValidated, true);
+    }
+  }
+});
+
+test('GLSL->WGSL 2-tier content-hashed cache (in-memory + browser localStorage), chunk pruning & streaming WASM', async () => {
+  const loaderSrc = fs.readFileSync(new URL('../src/glsl-bridge-loader.mjs', import.meta.url), 'utf8');
+  assert.match(loaderSrc, /WebAssembly\.instantiateStreaming/);
+  assert.equal(typeof GLSL_BRIDGE_CACHE_VERSION, 'string');
+
+  await loadGlslBridge();
+
+  // Install mock browser localStorage to verify Tier-2 persistent storage hits & quota safety
+  const storeMap = new Map();
+  let failQuota = false;
+  const mockStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => {
+      if (failQuota) throw new DOMException('QuotaExceededError');
+      storeMap.set(k, String(v));
+    },
+    removeItem: (k) => { storeMap.delete(k); },
+  };
+  const origLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { value: mockStorage, configurable: true, writable: true });
+
+  try {
+    clearGlslBridgeCache({ storage: true });
+    const req = {
+      vertexGlsl: ShaderLib.shadow.vertexShader,
+      fragmentGlsl: ShaderLib.shadow.fragmentShader,
+      defines: { USE_SHADOWMAP: 1, NUM_DIR_LIGHT_SHADOWS: 1, USE_SHADOW_NORMAL_BIAS: 1 },
+      chunks: { ...ShaderChunk },
+    };
+
+    // 1. Cold miss -> compiles via WASM & populates both memory and localStorage
+    const cold = compileGlslToWgslSync(req);
+    assert.equal(cold.ok, true, cold.error);
+    let st = getGlslBridgeCacheStats();
+    assert.equal(st.misses, 1);
+    assert.equal(st.memHits, 0);
+    assert.equal(st.storageHits, 0);
+    assert.equal(st.storageEntries, 1);
+
+    // 2. Identical request (even with different define key order & mutated UNREFERENCED chunk) -> Tier-1 memory hit!
+    const mutatedUnusedChunks = { ...ShaderChunk, meshbasic_frag: '/* unreferenced mutation */' };
+    const hit1 = tryCompileGlslToWgslSync({
+      vertexGlsl: req.vertexGlsl,
+      fragmentGlsl: req.fragmentGlsl,
+      defines: { USE_SHADOW_NORMAL_BIAS: 1, NUM_DIR_LIGHT_SHADOWS: 1, USE_SHADOWMAP: 1 },
+      chunks: mutatedUnusedChunks,
+    });
+    assert.equal(hit1.vertexWgsl, cold.vertexWgsl);
+    st = getGlslBridgeCacheStats();
+    assert.equal(st.memHits, 1);
+    assert.equal(st.misses, 1);
+
+    // 3. Simulated browser reload (clear memory only, keep localStorage) -> Tier-2 persistent storage hit!
+    clearGlslBridgeCache({ storage: false });
+    const hitStorage = tryCompileGlslToWgslSync(req);
+    assert.ok(hitStorage && hitStorage.ok === true);
+    assert.equal(hitStorage.vertexWgsl, cold.vertexWgsl);
+    assert.equal(hitStorage.fragmentWgsl, cold.fragmentWgsl);
+    st = getGlslBridgeCacheStats();
+    assert.equal(st.storageHits, 1);
+    assert.equal(st.misses, 0);
+
+    // 4. Mutating a REFERENCED chunk invalidates the cache key cleanly -> triggers fresh WASM compile!
+    const mutatedUsedChunks = {
+      ...ShaderChunk,
+      beginnormal_vertex: 'vec3 objectNormal = normalize( vec3( normal ) + vec3( 0.0, 1e-6, 0.0 ) );',
+    };
+    const recompiled = await compileGlslToWgsl({ ...req, chunks: mutatedUsedChunks });
+    assert.equal(recompiled.ok, true, recompiled.error);
+    st = getGlslBridgeCacheStats();
+    assert.equal(st.misses, 1);
+
+    // 5. Persistent storage QuotaExceededError degrades gracefully without breaking compilation
+    failQuota = true;
+    const quotaSafe = await compileGlslToWgsl({
+      vertexGlsl: 'void main() { gl_Position = vec4(position, 1.0); }',
+      fragmentGlsl: 'void main() { gl_FragColor = vec4(0.2, 0.4, 0.6, 1.0); }',
+    });
+    assert.equal(quotaSafe.ok, true, quotaSafe.error);
+  } finally {
+    failQuota = false;
+    clearGlslBridgeCache({ storage: true });
+    if (origLocalStorage) Object.defineProperty(globalThis, 'localStorage', origLocalStorage);
+    else delete globalThis.localStorage;
+  }
 });

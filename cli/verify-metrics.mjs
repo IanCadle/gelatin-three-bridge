@@ -731,3 +731,205 @@ export function renderComparisonPng(refRgba, candRgba, width, height, parityRepo
 
   return encodePNG(out, outW, outH);
 }
+
+// ============================================================================
+// 5. Honest GPU/CPU Timing Summaries & Hard Error + Visual Audit Gate
+// ============================================================================
+
+const SHADER_ERROR_RE = /(?:GLSL\s*->\s*WGSL|UnknownVariable|shader\s*(?:compile|compilation|validation)\s*(?:error|failed)|WGSL\s*(?:error|validation)|Tint|Naga|INVALID_OPERATION|INVALID_VALUE|program\s*link\s*failed)/i;
+
+/** Summarize an array of finite non-negative timing samples (ms). */
+export function summarizeTimingSamples(samples) {
+  const clean = (samples ?? []).filter((v) => Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
+  if (clean.length === 0) {
+    return { count: 0, median: null, p95: null, p99: null, mean: null, min: null, max: null };
+  }
+  const pct = (p) => {
+    const idx = (clean.length - 1) * p;
+    const lo = Math.floor(idx);
+    const hi = Math.min(clean.length - 1, Math.ceil(idx));
+    const frac = idx - lo;
+    return clean[lo] + (clean[hi] - clean[lo]) * frac;
+  };
+  const mean = clean.reduce((s, v) => s + v, 0) / clean.length;
+  return {
+    count: clean.length,
+    median: +pct(0.50).toFixed(3),
+    p95: +pct(0.95).toFixed(3),
+    p99: +pct(0.99).toFixed(3),
+    mean: +mean.toFixed(3),
+    min: +clean[0].toFixed(3),
+    max: +clean[clean.length - 1].toFixed(3),
+  };
+}
+
+/** Count consecutive frame-to-frame intervals strictly exceeding `thresholdMs` (default 25 ms). */
+export function countIntervalsOver(timestampsMs, thresholdMs = 25) {
+  if (!Array.isArray(timestampsMs) || timestampsMs.length < 2) return 0;
+  let over = 0;
+  for (let i = 1; i < timestampsMs.length; i++) {
+    const dt = timestampsMs[i] - timestampsMs[i - 1];
+    if (Number.isFinite(dt) && dt > thresholdMs) over++;
+  }
+  return over;
+}
+
+/** Classify collected console/page/WebGPU error records and detect shader compile failures. */
+export function classifyAuditErrors(errors = []) {
+  const list = Array.isArray(errors) ? errors : [];
+  const normalized = list.map((e) => (typeof e === 'string'
+    ? { type: 'error', text: e }
+    : { type: String(e?.type || 'error'), text: String(e?.text || e?.message || '') }));
+  const shaderErrors = normalized.filter((e) => e.type === 'shader-error' || SHADER_ERROR_RE.test(e.text));
+  const webgpuErrors = normalized.filter((e) => e.type === 'webgpu-uncaptured');
+  const consoleErrors = normalized.filter((e) => e.type === 'console.error' || e.type === 'console.assert');
+  const pageErrors = normalized.filter((e) => e.type === 'exception' || e.type === 'window-error' || e.type === 'unhandledrejection' || e.type === 'browser-log' || e.type === 'raf-step-error');
+  return {
+    total: normalized.length,
+    zeroErrors: normalized.length === 0,
+    shaderErrorCount: shaderErrors.length,
+    webgpuErrorCount: webgpuErrors.length,
+    consoleErrorCount: consoleErrors.length,
+    pageErrorCount: pageErrors.length,
+    errors: normalized,
+    shaderErrors,
+  };
+}
+
+/**
+ * Hard Gate 2/3 visual + zero-error audit verdict.
+ * Never passes a view when ANY console, page, shader, or WebGPU error was logged — even if pixels match!
+ */
+export function evaluateAuditGate({
+  visual,
+  errors = [],
+  webgpuUncapturedErrors = [],
+  thresholds = DEFAULT_GATE3_THRESHOLDS,
+} = {}) {
+  const t = { ...DEFAULT_GATE3_THRESHOLDS, ...thresholds };
+  const mergedErrors = [
+    ...(Array.isArray(errors) ? errors : []),
+    ...(Array.isArray(webgpuUncapturedErrors) ? webgpuUncapturedErrors.map((e) => (
+      typeof e === 'string' ? { type: 'webgpu-uncaptured', text: e } : e
+    )) : []),
+  ];
+  const errSummary = classifyAuditErrors(mergedErrors);
+
+  const msSsim = visual?.msSsim ?? 0;
+  const medianDeltaE = visual?.deltaE?.median ?? Infinity;
+  const tileP5 = visual?.tileGrid?.p5 ?? 0;
+  const tileMin = visual?.tileGrid?.min ?? 0;
+  const edgeIoU = visual?.edge?.edgeIoU ?? 0;
+  const candRad = visual?.radiometry?.cand ?? null;
+  const radiometryOk = visual?.checks?.radiometry ?? Boolean(candRad && !candRad.pureBlack && !candRad.flatBlank && candRad.nonFinitePixels === 0);
+
+  const checks = {
+    msSsim: msSsim >= t.msSsimMin,
+    medianDeltaE: medianDeltaE <= t.medianDeltaEMax,
+    tileP5Ssim: tileP5 >= t.tileP5SsimMin,
+    tileMinSsim: tileMin >= t.tileMinSsimMin,
+    edgeIoU: edgeIoU >= t.edgeIoUMin,
+    radiometry: radiometryOk,
+    zeroErrors: errSummary.zeroErrors,
+    zeroShaderErrors: errSummary.shaderErrorCount === 0,
+    zeroWebgpuErrors: errSummary.webgpuErrorCount === 0,
+  };
+
+  const missedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+  return {
+    pass: missedChecks.length === 0,
+    checks,
+    missedChecks,
+    thresholds: t,
+    errorSummary: errSummary,
+  };
+}
+
+/**
+ * Aggregate honest per-view performance passes (`Three.js` vs `Gelatin`, e.g. ABBA `[T1, G1, G2, T2]`).
+ * Strictly separates:
+ *  - `batchMsPerFrame`: 48-frame back-to-back GPU batch with ONE explicit GPU fence wait (`G/T < 1` => Gelatin faster)
+ *  - `singleFrameMs`: median over all individually GPU-fenced frames (48/pass = 96 across 2 passes)
+ *  - `cpuSubmitMs`: median CPU elapsed time inside `render()` BEFORE explicit GPU fence wait
+ *  - `pacedRaf`: browser-paced rAF throughput (`fps` incl. final GPU wait) + `intervalsOver25ms`
+ * Never reports rAF wait intervals as a GPU speedup.
+ */
+export function evaluateHonestPerformance(refPasses = [], candPasses = []) {
+  const aggregateSide = (passes) => {
+    const batchPerPass = [];
+    const batchCpuPerPass = [];
+    const singleSamples = [];
+    const cpuSamples = [];
+    const fpsPerPass = [];
+    const startupPerPass = [];
+    let intervalsOver25ms = 0;
+    let totalPacedDraws = 0;
+
+    for (const p of passes) {
+      if (Number.isFinite(p?.batchMsPerFrame)) batchPerPass.push(p.batchMsPerFrame);
+      if (Number.isFinite(p?.batchCpuMsPerFrame)) batchCpuPerPass.push(p.batchCpuMsPerFrame);
+      if (Array.isArray(p?.singleFrameMsSamples)) singleSamples.push(...p.singleFrameMsSamples);
+      else if (Number.isFinite(p?.singleFrameMs)) singleSamples.push(p.singleFrameMs);
+      if (Array.isArray(p?.cpuSubmitMsSamples)) cpuSamples.push(...p.cpuSubmitMsSamples);
+      else if (Number.isFinite(p?.cpuSubmitMs)) cpuSamples.push(p.cpuSubmitMs);
+      const fps = p?.pacedRaf?.fps ?? p?.fps;
+      if (Number.isFinite(fps)) fpsPerPass.push(fps);
+      const over = p?.pacedRaf?.intervalsOver25ms ?? p?.intervalsOver25ms;
+      if (Number.isFinite(over)) intervalsOver25ms += over;
+      const draws = p?.pacedRaf?.draws ?? p?.pacedDraws;
+      if (Number.isFinite(draws)) totalPacedDraws += draws;
+      if (Number.isFinite(p?.startupMs)) startupPerPass.push(p.startupMs);
+    }
+
+    const meanOf = (arr) => (arr.length ? +(arr.reduce((s, v) => s + v, 0) / arr.length).toFixed(3) : null);
+    const singleStats = summarizeTimingSamples(singleSamples);
+    const cpuStats = summarizeTimingSamples(cpuSamples);
+
+    return {
+      passCount: passes.length,
+      batchMsPerFrame: meanOf(batchPerPass),
+      batchMsPerPass: batchPerPass.map((v) => +v.toFixed(3)),
+      batchCpuMsPerFrame: meanOf(batchCpuPerPass),
+      singleFrameMs: singleStats.median,
+      singleFrameStats: singleStats,
+      cpuSubmitMs: cpuStats.median,
+      cpuSubmitStats: cpuStats,
+      pacedRaf: {
+        fps: fpsPerPass.length ? +(fpsPerPass.reduce((s, v) => s + v, 0) / fpsPerPass.length).toFixed(2) : null,
+        fpsPerPass: fpsPerPass.map((v) => +v.toFixed(2)),
+        intervalsOver25ms,
+        totalPacedDraws,
+      },
+      startupMs: meanOf(startupPerPass),
+      startupMsPerPass: startupPerPass.map((v) => +v.toFixed(1)),
+    };
+  };
+
+  const reference = aggregateSide(refPasses);
+  const candidate = aggregateSide(candPasses);
+  const gtBatchRatio = (reference.batchMsPerFrame > 0 && candidate.batchMsPerFrame > 0)
+    ? +(candidate.batchMsPerFrame / reference.batchMsPerFrame).toFixed(3)
+    : null;
+  const batchSpeedup = (reference.batchMsPerFrame > 0 && candidate.batchMsPerFrame > 0)
+    ? +(reference.batchMsPerFrame / candidate.batchMsPerFrame).toFixed(3)
+    : null;
+  const cpuSubmitRatio = (reference.cpuSubmitMs > 0 && candidate.cpuSubmitMs > 0)
+    ? +(candidate.cpuSubmitMs / reference.cpuSubmitMs).toFixed(3)
+    : null;
+  const singleFrameRatio = (reference.singleFrameMs > 0 && candidate.singleFrameMs > 0)
+    ? +(candidate.singleFrameMs / reference.singleFrameMs).toFixed(3)
+    : null;
+
+  return {
+    methodology: 'honest-gpu-fenced-v2',
+    reference,
+    candidate,
+    comparison: {
+      // G/T < 1.0 means Gelatin finished the 48-frame GPU batch faster than Three.js.
+      gtBatchRatio,
+      batchSpeedup,
+      cpuSubmitRatio,
+      singleFrameRatio,
+    },
+  };
+}

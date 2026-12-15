@@ -41,7 +41,9 @@ export class OrbitControls extends EventDispatcher {
     this._scale = 1;
 
     // Backed by Gelatin's OrbitCameraController for pose math & reduced-motion awareness
-    const eye = [this._position0.x, this._position0.y, this._position0.z];
+    const eye = this._position0.lengthSq() > 1e-10
+      ? [this._position0.x, this._position0.y, this._position0.z]
+      : [0, 0, 5];
     this._g4Controller = new OrbitCameraController({
       eye,
       target: [0, 0, 0],
@@ -180,10 +182,12 @@ export class OrbitControls extends EventDispatcher {
     this.object.updateMatrixWorld();
 
     // Keep Gelatin's OrbitCameraController synced for telemetry / camera queries
-    this._g4Controller.setPose?.({
-      eye: [this.object.position.x, this.object.position.y, this.object.position.z],
-      target: [this.target.x, this.target.y, this.target.z],
-    }, { immediate: true });
+    if (this.object.position.distanceToSquared(this.target) > 1e-10) {
+      this._g4Controller.setPose?.({
+        eye: [this.object.position.x, this.object.position.y, this.object.position.z],
+        target: [this.target.x, this.target.y, this.target.z],
+      }, { immediate: true });
+    }
 
     if (this.enableDamping) {
       this._sphericalDelta.theta *= (1 - k);

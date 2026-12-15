@@ -26,10 +26,26 @@ export class WorldMatrixSlab {
     this.parentIdx = new Int32Array(initialCap).fill(-1);
     this.dirtyBits = new Uint32Array(Math.ceil(initialCap / 32));
     this.owners = new Array(initialCap);
+    this.slotGen = new Uint32Array(initialCap);
     this.version = 0;
     this.xformSlab = null;
     this.backend = 'js';
     this._topoDirty = true;
+    this._topoVersion = 1;
+    this._hasWeakRef = typeof WeakRef === 'function';
+    this._finalizer = typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry(({ slot, gen }) => {
+          if (slot >= 0 && slot < this.cap && this.slotGen[slot] === gen) {
+            this.release(slot);
+          }
+        })
+      : null;
+  }
+
+  _getOwner(slot) {
+    const ref = this.owners[slot];
+    if (!ref) return null;
+    return this._hasWeakRef ? (ref.deref() ?? null) : ref;
   }
 
   attachXformSlab(slab) {
@@ -37,11 +53,11 @@ export class WorldMatrixSlab {
     const targetCap = Math.max(this.cap, slab.capacity);
     if (slab.capacity < targetCap) slab._alloc(targetCap);
 
-    // Preserve existing world matrices, parent links, and owner TRS inside the SIMD slab
+    // Preserve existing world matrices, parent links, and live owner TRS inside the SIMD slab
     slab.worldMat.set(this.matrices.subarray(0, this.count * 16));
     slab.parentIdx.set(this.parentIdx.subarray(0, this.count));
     for (let i = 0; i < this.count; i++) {
-      const o = this.owners[i];
+      const o = this._getOwner(i);
       if (!o) continue;
       const p3 = i * 3, q4 = i * 4, mOff = i * 16;
       slab.pos[p3] = o.position.x; slab.pos[p3 + 1] = o.position.y; slab.pos[p3 + 2] = o.position.z;
@@ -61,12 +77,17 @@ export class WorldMatrixSlab {
       nextD.set(this.dirtyBits);
       this.dirtyBits = nextD;
     }
+    if (this.slotGen.length < this.cap) {
+      const nextG = new Uint32Array(this.cap);
+      nextG.set(this.slotGen);
+      this.slotGen = nextG;
+    }
     if (this.owners.length < this.cap) this.owners.length = this.cap;
     this._topoDirty = true;
 
     // Rebind live Object3D Matrix4 views directly onto zero-copy WASM linear memory!
     for (let i = 0; i < this.count; i++) {
-      const o = this.owners[i];
+      const o = this._getOwner(i);
       if (o) o.matrixWorld.elements = this.matrices.subarray(i * 16, i * 16 + 16);
     }
   }
@@ -93,7 +114,10 @@ export class WorldMatrixSlab {
       s.localMat[off] = s.localMat[off + 5] = s.localMat[off + 10] = s.localMat[off + 15] = 1;
       s.markDirty(slot);
     }
-    this.owners[slot] = owner;
+    const gen = ((this.slotGen[slot] + 1) >>> 0) || 1;
+    this.slotGen[slot] = gen;
+    this.owners[slot] = this._hasWeakRef ? new WeakRef(owner) : owner;
+    if (this._finalizer) this._finalizer.register(owner, { slot, gen }, owner);
     this._topoDirty = true;
     this.markDirty(slot);
     return slot;
@@ -101,9 +125,17 @@ export class WorldMatrixSlab {
 
   release(slot) {
     if (slot < 0 || slot >= this.cap || !this.owners[slot]) return;
+    const owner = this._getOwner(slot);
+    if (owner && this._finalizer) {
+      try { this._finalizer.unregister(owner); } catch {}
+    }
+    this.slotGen[slot] = ((this.slotGen[slot] + 1) >>> 0) || 1;
     this.owners[slot] = null;
     this.parentIdx[slot] = -1;
     this.clearDirty(slot);
+    if (this.xformSlab) {
+      this.xformSlab.dirtyBits[slot >>> 5] &= ~(1 << (slot & 31));
+    }
     this._topoDirty = true;
     this.free.push(slot);
   }
@@ -114,6 +146,7 @@ export class WorldMatrixSlab {
     if (this.parentIdx[slot] !== p) {
       this.parentIdx[slot] = p;
       this._topoDirty = true;
+      this._topoVersion++;
     }
   }
 
@@ -153,13 +186,98 @@ export class WorldMatrixSlab {
     const nextD = new Uint32Array(Math.ceil(this.cap / 32));
     nextD.set(this.dirtyBits);
     this.dirtyBits = nextD;
+    const nextG = new Uint32Array(this.cap);
+    nextG.set(this.slotGen);
+    this.slotGen = nextG;
     this.owners.length = this.cap;
     this._topoDirty = true;
     // Rebind live Object3D Matrix4 views to the grown slab buffer.
     for (let i = 0; i < this.count; i++) {
-      const o = this.owners[i];
+      const o = this._getOwner(i);
       if (o) o.matrixWorld.elements = this.matrices.subarray(i * 16, i * 16 + 16);
     }
+  }
+
+  /**
+   * Run dirty-subtree hierarchy solve via WASM SIMD128 `XformSlab` (if loaded) or JS fallback,
+   * scanning ONLY the live `nodes` list when provided (never iterating orphaned temporary Object3Ds!).
+   */
+  updateSceneHierarchy(nodes, force = false) {
+    const s = this.xformSlab;
+    const count = this.count;
+    const nLen = nodes ? nodes.length : 0;
+    if (!s || count === 0 || nLen === 0) return 0;
+
+    let anyDirty = force;
+    let allAutoUpdate = true;
+    for (let k = 0; k < nLen; k++) {
+      const o = nodes[k];
+      const i = o._g4Slot;
+      if (i < 0 || (!force && !o.matrixWorldAutoUpdate)) continue;
+      if (o.matrixAutoUpdate) {
+        const posChanged = o._checkPosScaleDirty();
+        if (force || posChanged || o._localDirty || o.matrixWorldNeedsUpdate) {
+          const p3 = i * 3, q4 = i * 4;
+          s.pos[p3] = o.position.x; s.pos[p3 + 1] = o.position.y; s.pos[p3 + 2] = o.position.z;
+          s.quat[q4] = o.quaternion._x; s.quat[q4 + 1] = o.quaternion._y; s.quat[q4 + 2] = o.quaternion._z; s.quat[q4 + 3] = o.quaternion._w;
+          s.scale[p3] = o.scale.x; s.scale[p3 + 1] = o.scale.y; s.scale[p3 + 2] = o.scale.z;
+          s.markDirty(i);
+          o._localDirty = false;
+          o.matrixWorldNeedsUpdate = false;
+          anyDirty = true;
+        }
+      } else {
+        if (force || o._localDirty || o.matrixWorldNeedsUpdate) {
+          allAutoUpdate = false;
+          s.localMat.set(o.matrix.elements, i * 16);
+          s.markDirty(i);
+          o._localDirty = false;
+          o.matrixWorldNeedsUpdate = false;
+          anyDirty = true;
+        }
+      }
+    }
+    if (!anyDirty) return 0;
+
+    if (!allAutoUpdate) {
+      for (let k = 0; k < nLen; k++) {
+        const o = nodes[k];
+        const i = o._g4Slot;
+        if (i >= 0 && o.matrixAutoUpdate && ((s.dirtyBits[i >>> 5] & (1 << (i & 31))) !== 0)) {
+          o.matrix.compose(o.position, o.quaternion, o.scale);
+          s.localMat.set(o.matrix.elements, i * 16);
+        }
+      }
+    }
+
+    if (this._topoDirty) {
+      s.buildTopoOrder(count);
+      this._topoDirty = false;
+    }
+
+    const updated = s.update(count, { composeTrs: allAutoUpdate, useTopoOrder: true });
+    if (updated > 0) {
+      const words = (count + 31) >>> 5;
+      const wd = s.worldDirtyBits;
+      for (let w = 0; w < words; w++) {
+        let bits = wd[w];
+        while (bits !== 0) {
+          const tz = 31 - Math.clz32(bits & -bits);
+          bits &= bits - 1;
+          const idx = (w << 5) + tz;
+          if (idx >= count) break;
+          const o = this._getOwner(idx);
+          if (o) {
+            if (allAutoUpdate && o.matrixAutoUpdate) {
+              o.matrix.elements.set(s.localMat.subarray(idx * 16, idx * 16 + 16));
+            }
+            o._worldVersion++;
+            this.markDirty(idx);
+          }
+        }
+      }
+    }
+    return updated;
   }
 
   /**
@@ -174,7 +292,7 @@ export class WorldMatrixSlab {
     let anyDirty = force;
     let allAutoUpdate = true;
     for (let i = 0; i < count; i++) {
-      const o = this.owners[i];
+      const o = this._getOwner(i);
       if (!o || (!force && !o.matrixWorldAutoUpdate)) continue;
       if (o.matrixAutoUpdate) {
         const posChanged = o._checkPosScaleDirty();
@@ -204,7 +322,7 @@ export class WorldMatrixSlab {
     if (!allAutoUpdate) {
       // Mixed auto/manual local matrices: compose dirty auto nodes into localMat, then run SIMD multiply pass
       for (let i = 0; i < count; i++) {
-        const o = this.owners[i];
+        const o = this._getOwner(i);
         if (o && o.matrixAutoUpdate && ((s.dirtyBits[i >>> 5] & (1 << (i & 31))) !== 0)) {
           o.matrix.compose(o.position, o.quaternion, o.scale);
           s.localMat.set(o.matrix.elements, i * 16);
@@ -228,7 +346,7 @@ export class WorldMatrixSlab {
           bits &= bits - 1;
           const idx = (w << 5) + tz;
           if (idx >= count) break;
-          const o = this.owners[idx];
+          const o = this._getOwner(idx);
           if (o) {
             if (allAutoUpdate && o.matrixAutoUpdate) {
               o.matrix.elements.set(s.localMat.subarray(idx * 16, idx * 16 + 16));
@@ -451,16 +569,21 @@ export class Object3D extends EventDispatcher {
     WORLD_SLAB.markDirty(this._g4Slot);
   }
 
-  updateMatrixWorld(force = false) {
-    if (this.isScene && this.parent === null && WORLD_SLAB.xformSlab) {
-      WORLD_SLAB.updateHierarchy(force);
-      return;
-    }
+  _collectSubtree(out) {
+    out.push(this);
+    const ch = this.children;
+    for (let i = 0; i < ch.length; i++) ch[i]._collectSubtree(out);
+  }
+
+  _updateSubtreeDirect(force = false) {
     const posChanged = this.matrixAutoUpdate && this._checkPosScaleDirty();
     if (this.matrixAutoUpdate && (posChanged || this._localDirty)) {
       this.matrix.compose(this.position, this.quaternion, this.scale);
       this._localDirty = false;
       this.matrixWorldNeedsUpdate = true;
+      if (WORLD_SLAB.xformSlab && this._g4Slot >= 0) {
+        WORLD_SLAB.xformSlab.localMat.set(this.matrix.elements, this._g4Slot * 16);
+      }
     }
     if (this.matrixWorldNeedsUpdate || force) {
       if (this.parent === null) this.matrixWorld.copy(this.matrix);
@@ -474,6 +597,28 @@ export class Object3D extends EventDispatcher {
     for (let i = 0; i < ch.length; i++) {
       if (ch[i].matrixWorldAutoUpdate || force) ch[i].updateMatrixWorld(force);
     }
+  }
+
+  updateMatrixWorld(force = false) {
+    if (this.isScene && this.parent === null) {
+      if (WORLD_SLAB.xformSlab) {
+        if (this._flatTopoVer !== WORLD_SLAB._topoVersion || !this._flatNodes) {
+          const flat = [];
+          this._collectSubtree(flat);
+          this._flatNodes = flat;
+          this._flatTopoVer = WORLD_SLAB._topoVersion;
+        }
+        // Only dispatch WASM SIMD128 slab when slab is compact relative to this live scene;
+        // otherwise traverse ONLY this scene's live subtree (never scanning orphaned temp Object3Ds!).
+        if (this._flatNodes.length >= 256 && WORLD_SLAB.count <= this._flatNodes.length * 2) {
+          WORLD_SLAB.updateSceneHierarchy(this._flatNodes, force);
+          return;
+        }
+      }
+      this._updateSubtreeDirect(force);
+      return;
+    }
+    this._updateSubtreeDirect(force);
   }
 
   updateWorldMatrix(updateParents = false, updateChildren = false) {
@@ -575,12 +720,13 @@ export class Mesh extends Object3D {
 }
 
 export class InstancedMesh extends Mesh {
-  constructor(geometry, material, count) {
+  constructor(geometry, material, count = 0) {
     super(geometry, material);
     this.isInstancedMesh = true; this.type = 'InstancedMesh';
-    this.count = count;
-    this.instanceMatrix = new InstancedBufferAttribute(new Float32Array(count * 16), 16);
-    for (let i = 0; i < count; i++) {
+    const n = Math.max(0, (count | 0));
+    this.count = n;
+    this.instanceMatrix = new InstancedBufferAttribute(new Float32Array(n * 16), 16);
+    for (let i = 0; i < n; i++) {
       const o = i * 16;
       this.instanceMatrix.array[o] = this.instanceMatrix.array[o + 5] = this.instanceMatrix.array[o + 10] = this.instanceMatrix.array[o + 15] = 1;
     }
@@ -588,6 +734,18 @@ export class InstancedMesh extends Mesh {
     this.morphTexture = null;
     this.boundingBox = null;
     this.boundingSphere = null;
+  }
+  copy(src, recursive) {
+    super.copy(src, recursive);
+    this.instanceMatrix = src.instanceMatrix.clone();
+    if (src.instanceColor !== null) this.instanceColor = src.instanceColor.clone();
+    this.count = src.count;
+    if (src.boundingBox !== null) this.boundingBox = src.boundingBox.clone();
+    if (src.boundingSphere !== null) this.boundingSphere = src.boundingSphere.clone();
+    return this;
+  }
+  clone(recursive) {
+    return new this.constructor(this.geometry, this.material, this.count).copy(this, recursive);
   }
   setMatrixAt(i, m) { m.toArray(this.instanceMatrix.array, i * 16); this.instanceMatrix.needsUpdate = true; }
   getMatrixAt(i, m) { m.fromArray(this.instanceMatrix.array, i * 16); }

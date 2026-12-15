@@ -1096,6 +1096,29 @@ fn g4_pull_vec4(slot: u32, idx: u32) -> vec4<f32> {
   let d = tslPull.desc[slot];
   let o = d.x + idx * d.y;
   return vec4<f32>(tslPull.data[o], tslPull.data[o + 1u], tslPull.data[o + 2u], tslPull.data[o + 3u]);
+}
+fn g4_pull_mat4(slot: u32, idx: u32) -> mat4x4<f32> {
+  let d = tslPull.desc[slot];
+  let o = d.x + idx * d.y;
+  return mat4x4<f32>(
+    vec4<f32>(tslPull.data[o + 0u],  tslPull.data[o + 1u],  tslPull.data[o + 2u],  tslPull.data[o + 3u]),
+    vec4<f32>(tslPull.data[o + 4u],  tslPull.data[o + 5u],  tslPull.data[o + 6u],  tslPull.data[o + 7u]),
+    vec4<f32>(tslPull.data[o + 8u],  tslPull.data[o + 9u],  tslPull.data[o + 10u], tslPull.data[o + 11u]),
+    vec4<f32>(tslPull.data[o + 12u], tslPull.data[o + 13u], tslPull.data[o + 14u], tslPull.data[o + 15u]),
+  );
+}
+fn g4_inst_normal(m: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
+  let c0 = m[0].xyz;
+  let c1 = m[1].xyz;
+  let c2 = m[2].xyz;
+  let r0 = cross(c1, c2);
+  let r1 = cross(c2, c0);
+  let r2 = cross(c0, c1);
+  let det = dot(c0, r0);
+  let adj = mat3x3<f32>(r0, r1, r2) * select(-1.0, 1.0, det >= 0.0);
+  let outN = adj * n;
+  let len2 = dot(outN, outN);
+  return select(n, outN * inverseSqrt(len2), len2 > 1e-12);
 }`,
 };
 
@@ -1473,11 +1496,21 @@ class TslWgslCompiler {
           case 'positionWorld':
             if (this.stage === 'vertex') {
               this.registerUniform('modelWorldMatrix', 'mat4', null, true);
-              return { code: '(tslU.modelWorldMatrix * vec4<f32>(inV.pos, 1.0)).xyz', type: 'vec3' };
+              return {
+                code: this.isInstanced
+                  ? '(tslU.modelWorldMatrix * (tsl_instMat * vec4<f32>(inV.pos, 1.0))).xyz'
+                  : '(tslU.modelWorldMatrix * vec4<f32>(inV.pos, 1.0)).xyz',
+                type: 'vec3',
+              };
             }
             return { code: 'inF.worldPos', type: 'vec3' };
           case 'positionView':
             if (this.stage === 'vertex') {
+              if (this.isInstanced) {
+                this.registerUniform('viewMatrix', 'mat4', null, true);
+                this.registerUniform('modelWorldMatrix', 'mat4', null, true);
+                return { code: '(tslU.viewMatrix * (tslU.modelWorldMatrix * (tsl_instMat * vec4<f32>(inV.pos, 1.0)))).xyz', type: 'vec3' };
+              }
               this.registerUniform('modelViewMatrix', 'mat4', null, true);
               return { code: '(tslU.modelViewMatrix * vec4<f32>(inV.pos, 1.0)).xyz', type: 'vec3' };
             }
@@ -1485,6 +1518,11 @@ class TslWgslCompiler {
             return { code: '(tslU.viewMatrix * vec4<f32>(inF.worldPos, 1.0)).xyz', type: 'vec3' };
           case 'positionViewDirection':
             if (this.stage === 'vertex') {
+              if (this.isInstanced) {
+                this.registerUniform('viewMatrix', 'mat4', null, true);
+                this.registerUniform('modelWorldMatrix', 'mat4', null, true);
+                return { code: 'normalize(-(tslU.viewMatrix * (tslU.modelWorldMatrix * (tsl_instMat * vec4<f32>(inV.pos, 1.0)))).xyz)', type: 'vec3' };
+              }
               this.registerUniform('modelViewMatrix', 'mat4', null, true);
               return { code: 'normalize(-(tslU.modelViewMatrix * vec4<f32>(inV.pos, 1.0)).xyz)', type: 'vec3' };
             }
@@ -1498,13 +1536,23 @@ class TslWgslCompiler {
             }
             if (this.stage === 'vertex') {
               this.registerUniform('modelNormalMatrix', 'mat3', null, true);
-              return { code: 'normalize(tslU.modelNormalMatrix * inV.nrm)', type: 'vec3' };
+              return {
+                code: this.isInstanced
+                  ? 'normalize(tslU.modelNormalMatrix * g4_inst_normal(tsl_instMat, inV.nrm))'
+                  : 'normalize(tslU.modelNormalMatrix * inV.nrm)',
+                type: 'vec3',
+              };
             }
             return { code: 'normalize(inF.worldNrm)', type: 'vec3' };
           case 'normalWorldGeometry':
             if (this.stage === 'vertex') {
               this.registerUniform('modelNormalMatrix', 'mat3', null, true);
-              return { code: 'normalize(tslU.modelNormalMatrix * inV.nrm)', type: 'vec3' };
+              return {
+                code: this.isInstanced
+                  ? 'normalize(tslU.modelNormalMatrix * g4_inst_normal(tsl_instMat, inV.nrm))'
+                  : 'normalize(tslU.modelNormalMatrix * inV.nrm)',
+                type: 'vec3',
+              };
             }
             return { code: 'normalize(inF.worldNrm)', type: 'vec3' };
           case 'normalView':
@@ -1512,6 +1560,10 @@ class TslWgslCompiler {
               return { code: 'tsl_normalView', type: 'vec3' };
             }
             this.registerUniform('viewMatrix', 'mat4', null, true);
+            if (this.stage === 'vertex' && this.isInstanced) {
+              this.registerUniform('modelNormalMatrix', 'mat3', null, true);
+              return { code: 'normalize((tslU.viewMatrix * vec4<f32>(tslU.modelNormalMatrix * g4_inst_normal(tsl_instMat, inV.nrm), 0.0)).xyz)', type: 'vec3' };
+            }
             return {
               code: this.stage === 'vertex'
                 ? 'normalize((tslU.viewMatrix * vec4<f32>(inV.nrm, 0.0)).xyz)'
@@ -1523,7 +1575,12 @@ class TslWgslCompiler {
           case 'tangentWorld':
             if (this.stage === 'vertex') {
               this.registerUniform('modelWorldMatrix', 'mat4', null, true);
-              return { code: 'normalize((tslU.modelWorldMatrix * vec4<f32>(inV.tan.xyz, 0.0)).xyz)', type: 'vec3' };
+              return {
+                code: this.isInstanced
+                  ? 'normalize((tslU.modelWorldMatrix * (tsl_instMat * vec4<f32>(inV.tan.xyz, 0.0))).xyz)'
+                  : 'normalize((tslU.modelWorldMatrix * vec4<f32>(inV.tan.xyz, 0.0)).xyz)',
+                type: 'vec3',
+              };
             }
             return { code: 'normalize(inF.tangent)', type: 'vec3' };
           case 'cameraPosition':
@@ -2191,6 +2248,115 @@ class TslWgslCompiler {
     return 'vec3';
   }
 
+  _collectMutatedVars(stmts, outSet) {
+    for (const s of stmts) {
+      if (s.kind === 'varDecl') {
+        outSet.add(s.id);
+      } else if (s.kind === 'assign') {
+        let t = s.target;
+        while (t && (t.op === 'swizzle' || t.op === 'element')) t = t.args[0];
+        if (t?.op === 'varRef') outSet.add(t.value.id);
+      } else if (s.kind === 'if') {
+        for (const br of s.branches) this._collectMutatedVars(br.body, outSet);
+        if (s.elseBody) this._collectMutatedVars(s.elseBody, outSet);
+      } else if (s.kind === 'loop') {
+        if (s.varName) outSet.add(Number(s.varName.split('_').pop()));
+        this._collectMutatedVars(s.body, outSet);
+      } else if (s.kind === 'switch') {
+        for (const c of s.cases) this._collectMutatedVars(c.body, outSet);
+        if (s.defaultBody) this._collectMutatedVars(s.defaultBody, outSet);
+      }
+    }
+  }
+
+  _analyzeLoopInvariant(rawNode, mutatedIds, memo) {
+    const node = wrap(rawNode);
+    if (memo.has(node)) return memo.get(node);
+    const op = node.op;
+    let res;
+    if (op === 'const' || op === 'uniform' || op === 'uniformArray' || op === 'builtin' || op === 'uv' || op === 'varying' || op === 'varyingProperty' || op === 'materialRef') {
+      res = { inv: true, hasTex: false };
+    } else if (op === 'varRef') {
+      res = { inv: !mutatedIds.has(node.value.id), hasTex: false };
+    } else if (op === 'fnCall') {
+      res = { inv: false, hasTex: true };
+    } else {
+      let inv = true;
+      let hasTex = op === 'texture2d' || op === 'texture3d' || op === 'cubeTexture' || op === 'textureLoad' || op === 'pmremTexture' || op === 'shadow';
+      for (const a of node.args ?? []) {
+        const sub = this._analyzeLoopInvariant(a, mutatedIds, memo);
+        if (!sub.inv) inv = false;
+        if (sub.hasTex) hasTex = true;
+      }
+      const cfg = node._texCfg;
+      if (cfg) {
+        for (const k of ['lod', 'ddx', 'ddy', 'compare']) {
+          if (cfg[k]) {
+            const sub = this._analyzeLoopInvariant(cfg[k], mutatedIds, memo);
+            if (!sub.inv) inv = false;
+            if (sub.hasTex) hasTex = true;
+          }
+        }
+      }
+      res = { inv, hasTex };
+    }
+    memo.set(node, res);
+    return res;
+  }
+
+  _hoistLoopExpr(rawNode, mutatedIds, memo, lines, allowTex) {
+    const node = wrap(rawNode);
+    const info = this._analyzeLoopInvariant(node, mutatedIds, memo);
+    const op = node.op;
+    if (info.inv && (allowTex || !info.hasTex)) {
+      const canCache = op !== 'const' && op !== 'varRef' && op !== 'uniform' && op !== 'uniformArray'
+        && op !== 'uv' && op !== 'builtin' && op !== 'swizzle' && op !== 'element'
+        && op !== 'varying' && op !== 'varyingProperty' && op !== 'materialRef';
+      if (canCache && !this.exprCache.has(node)) {
+        this.emitExpr(node, lines);
+      }
+      return;
+    }
+    if (op === 'fnCall') {
+      for (const a of node.args ?? []) this._hoistLoopExpr(a, mutatedIds, memo, lines, allowTex);
+      return;
+    }
+    for (const a of node.args ?? []) this._hoistLoopExpr(a, mutatedIds, memo, lines, allowTex);
+    const cfg = node._texCfg;
+    if (cfg) {
+      for (const k of ['lod', 'ddx', 'ddy', 'compare']) {
+        if (cfg[k]) this._hoistLoopExpr(cfg[k], mutatedIds, memo, lines, allowTex);
+      }
+    }
+  }
+
+  _hoistLoopStmts(stmts, mutatedIds, memo, lines, allowTex) {
+    let uncond = allowTex;
+    for (const st of stmts) {
+      if (st.kind === 'break' || st.kind === 'continue' || st.kind === 'discard') {
+        uncond = false;
+      } else if (st.kind === 'varDecl') {
+        this._hoistLoopExpr(st.init, mutatedIds, memo, lines, uncond);
+      } else if (st.kind === 'assign') {
+        this._hoistLoopExpr(st.rhs, mutatedIds, memo, lines, uncond);
+      } else if (st.kind === 'if') {
+        if (st.branches.length > 0) this._hoistLoopExpr(st.branches[0].cond, mutatedIds, memo, lines, uncond);
+        for (let bi = 1; bi < st.branches.length; bi++) this._hoistLoopExpr(st.branches[bi].cond, mutatedIds, memo, lines, false);
+        for (const br of st.branches) this._hoistLoopStmts(br.body, mutatedIds, memo, lines, false);
+        if (st.elseBody) this._hoistLoopStmts(st.elseBody, mutatedIds, memo, lines, false);
+        uncond = false;
+      } else if (st.kind === 'loop') {
+        this._hoistLoopStmts(st.body, mutatedIds, memo, lines, false);
+        uncond = false;
+      } else if (st.kind === 'switch') {
+        this._hoistLoopExpr(st.selector, mutatedIds, memo, lines, uncond);
+        for (const c of st.cases) this._hoistLoopStmts(c.body, mutatedIds, memo, lines, false);
+        if (st.defaultBody) this._hoistLoopStmts(st.defaultBody, mutatedIds, memo, lines, false);
+        uncond = false;
+      }
+    }
+  }
+
   emitBlock(stmts, lines, indent) {
     for (const s of stmts) {
       switch (s.kind) {
@@ -2211,7 +2377,6 @@ class TslWgslCompiler {
             const bin = s.op[0];
             lines.push(`${indent}${lhs.code} = (${lhs.code} ${bin} ${coerced});`);
           }
-          this.exprCache = new Map();
           break;
         }
         case 'if': {
@@ -2244,15 +2409,30 @@ class TslWgslCompiler {
           }
           lines.push(`${indent}}`);
           for (let k = 0; k < extraClose; k++) lines.push(`${indent}}`);
-          this.exprCache = new Map();
+          this.exprCache = parentCache;
           break;
         }
         case 'loop': {
           this.hasImperativeControlFlow = true;
+          const mutatedIds = new Set();
+          if (s.varName) mutatedIds.add(Number(s.varName.split('_').pop()));
+          this._collectMutatedVars(s.body, mutatedIds);
+          const invMemo = new Map();
+          const guaranteedOnce = !s.whileCond && s.start?.op === 'const' && s.end?.op === 'const'
+            && ((s.condition === '<' && s.start.value < s.end.value)
+              || (s.condition === '<=' && s.start.value <= s.end.value)
+              || (s.condition === '>' && s.start.value > s.end.value)
+              || (s.condition === '>=' && s.start.value >= s.end.value));
+          this._hoistLoopStmts(s.body, mutatedIds, invMemo, lines, guaranteedOnce);
+          const preLoopCache = this.exprCache;
+          const loopBodyCache = new Map();
+          for (const [k, v] of preLoopCache) {
+            if (this._analyzeLoopInvariant(k, mutatedIds, invMemo).inv) loopBodyCache.set(k, v);
+          }
           if (s.whileCond) {
             lines.push(`${indent}loop {`);
             this.nonUniformDepth++;
-            this.exprCache = new Map();
+            this.exprCache = new Map(loopBodyCache);
             const cE = this.emitExpr(s.whileCond, lines);
             lines.push(`${indent}  if (!(${this.coerce(cE.code, cE.type, 'bool')})) { break; }`);
             this.emitBlock(s.body, lines, `${indent}  `);
@@ -2272,12 +2452,12 @@ class TslWgslCompiler {
               `${indent}for (var ${s.varName}: ${wgslType(vt)} = ${initCode}; ${s.varName} ${s.condition} ${endCode}; ${s.varName} = ${s.varName} ${updOp} ${stepCode}) {`,
             );
             this.nonUniformDepth++;
-            this.exprCache = new Map();
+            this.exprCache = new Map(loopBodyCache);
             this.emitBlock(s.body, lines, `${indent}  `);
             this.nonUniformDepth--;
             lines.push(`${indent}}`);
           }
-          this.exprCache = new Map();
+          this.exprCache = loopBodyCache;
           break;
         }
         case 'switch': {
@@ -2301,7 +2481,7 @@ class TslWgslCompiler {
           lines.push(`${indent}  }`);
           this.nonUniformDepth--;
           lines.push(`${indent}}`);
-          this.exprCache = new Map();
+          this.exprCache = parentCache;
           break;
         }
         case 'break':
@@ -2437,6 +2617,9 @@ export function compileNodeMaterial(material = {}, opts = {}) {
   c.material = material;
   const isQuadPass = Boolean(opts.isQuadPass);
   const isDepthPass = Boolean(opts.isDepthPass);
+  const isInstanced = Boolean(!isQuadPass && opts.isInstanced);
+  const hasInstanceColor = Boolean(isInstanced && opts.hasInstanceColor);
+  c.isInstanced = isInstanced;
   const isUnlit = Boolean(material.isMeshBasicNodeMaterial || material.unlit || isQuadPass || material.fragmentNode);
 
   // Ensure standard camera/model matrices are registered in UBO
@@ -2523,16 +2706,15 @@ export function compileNodeMaterial(material = {}, opts = {}) {
         colNode = vec4(baseCol, float(1.0));
       }
     }
-    if (material.vertexColors) {
-      colNode = vec4(colNode.rgb.mul(vertexColor(0).rgb), colNode.a);
-    }
     const opacityNode = material.opacityNode ?? float(material.opacity ?? 1.0);
     const colE = c.emitExpr(colNode, fragBody);
     const opE = c.emitExpr(opacityNode, fragBody);
-    const colVec4 = typeWidth(colE.type) === 4
-      ? `vec4<f32>((${colE.code}).xyz, (${colE.code}).w * ${c.coerce(opE.code, opE.type, 'f32')})`
-      : `vec4<f32>(${c.coerce(colE.code, colE.type, 'vec3')}, ${c.coerce(opE.code, opE.type, 'f32')})`;
-    fragBody.push(`  var tsl_diffuseColor: vec4<f32> = ${colVec4};`);
+    const baseRgb = typeWidth(colE.type) === 4 ? `(${colE.code}).xyz` : c.coerce(colE.code, colE.type, 'vec3');
+    const tintedRgb = (material.vertexColors || hasInstanceColor) ? `(${baseRgb} * inF.vCol.xyz)` : baseRgb;
+    const baseAlpha = typeWidth(colE.type) === 4
+      ? `((${colE.code}).w * ${c.coerce(opE.code, opE.type, 'f32')})`
+      : c.coerce(opE.code, opE.type, 'f32');
+    fragBody.push(`  var tsl_diffuseColor: vec4<f32> = vec4<f32>(${tintedRgb}, ${baseAlpha});`);
     c.hasDiffuseVar = true;
 
     // Optional alphaTest discard
@@ -2685,20 +2867,22 @@ export function compileNodeMaterial(material = {}, opts = {}) {
         fragBody.push(`    let shC = tslU.uG4ShadowMatrix0 * vec4<f32>(${shPosCode}, 1.0);`);
         fragBody.push(`    let shN = shC.xyz / max(shC.w, 1e-6);`);
         fragBody.push(`    let shUV = vec2<f32>(shN.x, 1.0 - shN.y);`);
-        fragBody.push(`    let inSh = shUV.x >= 0.001 && shUV.x <= 0.999 && shUV.y >= 0.001 && shUV.y <= 0.999 && shN.z >= 0.0 && shN.z <= 1.0;`);
-        fragBody.push(`    let tx = (vec2<f32>(1.0) / max(vec2<f32>(textureDimensions(${shTb.name}_tex, 0)), vec2<f32>(1.0))) * max(tslU.uG4ShadowParams.w, 0.5);`);
-        fragBody.push(`    let biasZ = shN.z + tslU.uG4ShadowParams.y;`);
-        fragBody.push(`    var shSum: f32 = 0.0;`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + vec2<f32>(-tx.x, -tx.y), vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + vec2<f32>(0.0, -tx.y), vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + vec2<f32>(tx.x, -tx.y), vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + vec2<f32>(-tx.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV, vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + vec2<f32>(tx.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + vec2<f32>(-tx.x, tx.y), vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + vec2<f32>(0.0, tx.y), vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + vec2<f32>(tx.x, tx.y), vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
-        fragBody.push(`    ${shVar} = select(1.0, shSum * (1.0 / 9.0), inSh);`);
+        const allowNdotLSkip = material.side !== 2 && !material.receivedShadowPositionNode;
+        if (allowNdotLSkip) c.registerUniform('uG4SunDir', 'vec3', null, true);
+        fragBody.push(`    let inSh = shUV.x >= 0.001 && shUV.x <= 0.999 && shUV.y >= 0.001 && shUV.y <= 0.999 && shN.z >= 0.0 && shN.z <= 1.0${allowNdotLSkip ? ' && dot(tsl_normalView, tslU.uG4SunDir) > 0.0' : ''};`);
+        fragBody.push(`    if (inSh) {`);
+        fragBody.push(`      let tx = (vec2<f32>(1.0) / max(vec2<f32>(textureDimensions(${shTb.name}_tex, 0)), vec2<f32>(1.0))) * max(tslU.uG4ShadowParams.w, 0.5);`);
+        fragBody.push(`      let biasZ = shN.z + tslU.uG4ShadowParams.y;`);
+        fragBody.push(`      let shPhi = fract(52.9829189 * fract(dot(inF.fragPos.xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.28318530718;`);
+        fragBody.push(`      let shRot = mat2x2<f32>(vec2<f32>(cos(shPhi), sin(shPhi)), vec2<f32>(-sin(shPhi), cos(shPhi)));`);
+        fragBody.push(`      var shSum: f32 = 0.0;`);
+        fragBody.push(`      shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + (shRot * vec2<f32>( 0.3162278,  0.0000000)) * tx, vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
+        fragBody.push(`      shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + (shRot * vec2<f32>(-0.4038735,  0.3699813)) * tx, vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
+        fragBody.push(`      shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + (shRot * vec2<f32>( 0.0618193, -0.7043993)) * tx, vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
+        fragBody.push(`      shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + (shRot * vec2<f32>( 0.5177453,  0.6572213)) * tx, vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
+        fragBody.push(`      shSum += textureSampleCompareLevel(${shTb.name}_tex, ${shTb.name}_samp, clamp(shUV + (shRot * vec2<f32>(-0.9229084, -0.2196363)) * tx, vec2<f32>(0.0), vec2<f32>(1.0)), biasZ);`);
+        fragBody.push(`      ${shVar} = shSum * 0.2;`);
+        fragBody.push(`    }`);
         fragBody.push(`  }`);
         const shId = _nextVarId++;
         c.varTypes.set(shId, 'f32');
@@ -2795,12 +2979,25 @@ export function compileNodeMaterial(material = {}, opts = {}) {
     localPosExpr = 'vec3<f32>(qx, qy, 0.0)';
     localNrmExpr = 'vec3<f32>(0.0, 0.0, 1.0)';
   } else {
+    if (isInstanced) {
+      const instPa = c.registerPullAttr('instanceMatrix', 'mat4', true, 1);
+      vertBody.push(`  let tsl_instMat: mat4x4<f32> = g4_pull_mat4(${instPa.slot}u, inV.instIdx);`);
+    }
+    if (hasInstanceColor) {
+      const icPa = c.registerPullAttr('instanceColor', 'vec3', true, 1);
+      vertBody.push(`  let tsl_instCol: vec3<f32> = g4_pull_vec3(${icPa.slot}u, inV.instIdx);`);
+    }
     const posSrc = (isDepthPass && material.castShadowPositionNode) ? material.castShadowPositionNode : (material.positionNode ?? positionLocal);
     const posE = c.emitExpr(posSrc, vertBody);
     const localP3 = c.coerce(posE.code, posE.type, 'vec3');
     vertBody.push(`  let tsl_localPos: vec3<f32> = ${localP3};`);
-    vertBody.push('  let tsl_worldPos4: vec4<f32> = tslU.modelWorldMatrix * vec4<f32>(tsl_localPos, 1.0);');
-    vertBody.push('  let tsl_worldNrm: vec3<f32> = normalize(tslU.modelNormalMatrix * inV.nrm);');
+    if (isInstanced) {
+      vertBody.push('  let tsl_worldPos4: vec4<f32> = tslU.modelWorldMatrix * (tsl_instMat * vec4<f32>(tsl_localPos, 1.0));');
+      vertBody.push('  let tsl_worldNrm: vec3<f32> = normalize(tslU.modelNormalMatrix * g4_inst_normal(tsl_instMat, inV.nrm));');
+    } else {
+      vertBody.push('  let tsl_worldPos4: vec4<f32> = tslU.modelWorldMatrix * vec4<f32>(tsl_localPos, 1.0);');
+      vertBody.push('  let tsl_worldNrm: vec3<f32> = normalize(tslU.modelNormalMatrix * inV.nrm);');
+    }
     if (material.vertexNode && !isDepthPass) {
       const vnE = c.emitExpr(material.vertexNode, vertBody);
       clipPosExpr = c.coerce(vnE.code, vnE.type, 'vec4');
@@ -2891,7 +3088,7 @@ export function compileNodeMaterial(material = {}, opts = {}) {
     vertOutStruct,
     c.buildHelpersCode(c.vHelpers),
     c.vFnDecls.join('\n\n'),
-    `@vertex\nfn vs_main(io: TslVertInIO) -> TslVertOut {\n${vertCtxInit}\n${vertBody.join('\n')}\n  var outV: TslVertOut;\n  outV.clipPos = ${clipPosExpr};\n  outV.worldPos = ${worldPosExpr};\n  outV.worldNrm = ${worldNrmExpr};\n  outV.uv0 = ${isQuadPass ? 'vec2<f32>(qx * 0.5 + 0.5, 0.5 - qy * 0.5)' : 'inV.uv0'};\n  outV.uv1 = ${isQuadPass ? 'vec2<f32>(qx * 0.5 + 0.5, 0.5 - qy * 0.5)' : 'inV.uv1'};\n  outV.localPos = ${localPosExpr};\n  outV.localNrm = ${localNrmExpr};\n  outV.tangent = ${isQuadPass ? 'vec3<f32>(1.0, 0.0, 0.0)' : 'inV.tan.xyz'};\n  outV.vCol = ${isQuadPass ? 'vec4<f32>(1.0)' : 'inV.col'};\n${customVaryingAssigns.join('\n')}\n  return outV;\n}`,
+    `@vertex\nfn vs_main(io: TslVertInIO) -> TslVertOut {\n${vertCtxInit}\n${vertBody.join('\n')}\n  var outV: TslVertOut;\n  outV.clipPos = ${clipPosExpr};\n  outV.worldPos = ${worldPosExpr};\n  outV.worldNrm = ${worldNrmExpr};\n  outV.uv0 = ${isQuadPass ? 'vec2<f32>(qx * 0.5 + 0.5, 0.5 - qy * 0.5)' : 'inV.uv0'};\n  outV.uv1 = ${isQuadPass ? 'vec2<f32>(qx * 0.5 + 0.5, 0.5 - qy * 0.5)' : 'inV.uv1'};\n  outV.localPos = ${localPosExpr};\n  outV.localNrm = ${localNrmExpr};\n  outV.tangent = ${isQuadPass ? 'vec3<f32>(1.0, 0.0, 0.0)' : 'inV.tan.xyz'};\n  outV.vCol = ${isQuadPass ? 'vec4<f32>(1.0)' : hasInstanceColor ? 'vec4<f32>(inV.col.rgb * tsl_instCol, inV.col.a)' : 'inV.col'};\n${customVaryingAssigns.join('\n')}\n  return outV;\n}`,
   ].filter(Boolean).join('\n\n');
 
   const fragFnSig = fragOutStruct

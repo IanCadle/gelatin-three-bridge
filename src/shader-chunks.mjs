@@ -65,7 +65,11 @@ vec3 g4ShNrm = objectNormal;
 #ifdef USE_INSTANCING
 g4ShNrm = mat3( instanceMatrix ) * g4ShNrm;
 #endif
-g4ShWorldPos += normalize( mat3( modelMatrix ) * g4ShNrm ) * max( -uG4ShadowParams.z, 0.0 );
+vec3 g4ShWorldNrm = mat3( modelMatrix ) * g4ShNrm;
+float g4ShNrmLen = length( g4ShWorldNrm );
+if ( g4ShNrmLen > 1e-6 ) {
+  g4ShWorldPos += ( g4ShWorldNrm / g4ShNrmLen ) * max( -uG4ShadowParams.z, 0.0 );
+}
 #endif
 vG4ShadowCoord0 = uG4ShadowMatrix0 * vec4( g4ShWorldPos, 1.0 );
 vG4ShadowCoord1 = uG4ShadowMatrix1 * vec4( g4ShWorldPos, 1.0 );
@@ -447,8 +451,16 @@ void main() {
 #include <shadowmap_pars_vertex>
 #include <fog_pars_vertex>
 void main() {
+  #include <beginnormal_vertex>
+  #include <morphnormal_vertex>
+  #include <skinbase_vertex>
+  #include <skinnormal_vertex>
+  #include <defaultnormal_vertex>
   #include <begin_vertex>
+  #include <morphtarget_vertex>
+  #include <skinning_vertex>
   #include <project_vertex>
+  #include <logdepthbuf_vertex>
   #include <worldpos_vertex>
   #include <shadowmap_vertex>
   #include <fog_vertex>

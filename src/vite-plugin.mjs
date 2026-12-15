@@ -33,8 +33,21 @@ export function gelatinThreeBridgePlugin(options = {}) {
   return {
     name: 'gelatin-three-bridge',
     enforce: 'pre',
-    config() {
+    config(userConfig) {
+      const existingAllow = Array.isArray(userConfig?.server?.fs?.allow) ? userConfig.server.fs.allow : [];
+      const fsAllow = Array.from(new Set([
+        ...existingAllow,
+        userConfig?.root ? path.resolve(userConfig.root) : process.cwd(),
+        process.cwd(),
+        BRIDGE_DIR,
+        path.resolve(BRIDGE_DIR, '..', 'Gelatin4'),
+      ].filter(Boolean)));
       return {
+        server: {
+          fs: {
+            allow: fsAllow,
+          },
+        },
         resolve: {
           alias: [
             { find: /^three\/webgpu$/, replacement: path.join(SRC_DIR, 'webgpu.mjs') },

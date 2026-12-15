@@ -10,6 +10,8 @@ import {
 import {
   LineBasicNodeMaterial,
   MeshLambertNodeMaterial,
+  MeshStandardNodeMaterial,
+  NodeMaterial,
 } from '../src/webgpu.mjs';
 import { ZSTDDecoder } from '../src/addons/libs/zstddec.module.mjs';
 import {
@@ -650,4 +652,61 @@ test('addons/libs/tween.module.mjs: Tween, Group, Easing, chaining, yoyo, and to
   assert.ok(Math.abs(obj.v - 1) < 1e-6);
   grp.update(200);
   assert.ok(Math.abs(obj.v - 0) < 1e-6);
+});
+
+test('Wave 15A-2: TSL InstancedMesh compiles SSBO instanceMatrix + instanceColor (color & depth pass) and validates in naga 31.0.1', () => {
+  const mat = new MeshStandardNodeMaterial({ color: 0xf7be36, roughness: 0.41, metalness: 0.12 });
+  mat.colorNode = vec3(0.95, 0.75, 0.21);
+  mat.positionNode = positionLocal.add(vec3(0.0, 0.002, 0.0));
+
+  const instCompiled = compileNodeMaterial(mat, { isInstanced: true, hasInstanceColor: false });
+  assert.equal(instCompiled.ok, true);
+  assert.match(instCompiled.vertexWgsl, /g4_pull_mat4\(/);
+  assert.match(instCompiled.vertexWgsl, /g4_inst_normal\(/);
+  assert.match(instCompiled.vertexWgsl, /tsl_instMat/);
+  assert.ok(instCompiled.vertexPullLayout?.attributes?.some((a) => a.name === 'instanceMatrix' && a.components === 16 && a.stepMode === 'instance'));
+  assertNagaValid(instCompiled, 'TSL InstancedMesh color pass');
+
+  const instColorCompiled = compileNodeMaterial(mat, { isInstanced: true, hasInstanceColor: true });
+  assert.equal(instColorCompiled.ok, true);
+  assert.match(instColorCompiled.vertexWgsl, /tsl_instCol/);
+  assert.match(instColorCompiled.fragmentWgsl, /inF\.vCol/);
+  assert.ok(instColorCompiled.vertexPullLayout?.attributes?.some((a) => a.name === 'instanceColor' && a.components === 3 && a.stepMode === 'instance'));
+  assertNagaValid(instColorCompiled, 'TSL InstancedMesh + instanceColor color pass');
+
+  const instDepthCompiled = compileNodeMaterial(mat, { isInstanced: true, isDepthPass: true });
+  assert.equal(instDepthCompiled.ok, true);
+  assert.match(instDepthCompiled.vertexWgsl, /g4_pull_mat4\(/);
+  assertNagaValid(instDepthCompiled, 'TSL InstancedMesh depth/shadow pass');
+});
+
+test('Wave 15A-2: TSL exprCache preserves pre-assignment let bindings across var.assign() in binary-search SSR loops and validates in naga 31.0.1', () => {
+  const mat = new NodeMaterial();
+  mat.fragmentNode = Fn(() => {
+    const lo = float(0.0).toVar('lo');
+    const hi = float(1.0).toVar('hi');
+    const bestUv = vec2(0.0).toVar('bestUv');
+    const bestDz = float(1.0).toVar('bestDz');
+    Loop(5, () => {
+      const mid = lo.add(hi).mul(0.5);
+      const sampleUv = vec2(mid, mid.mul(0.5));
+      const dz = sampleUv.x.sub(0.35);
+      If(dz.greaterThanEqual(0.0), () => {
+        hi.assign(mid);
+        bestUv.assign(sampleUv);
+        bestDz.assign(dz);
+      }).Else(() => {
+        lo.assign(mid);
+      });
+    });
+    return vec4(bestUv.x, bestUv.y, bestDz, 1.0);
+  })();
+  const compiled = compileNodeMaterial(mat, { isQuadPass: true });
+  assert.equal(compiled.ok, true);
+  // Ensure `bestUv = ...` and `bestDz = ...` inside `if (...)` reuse pre-assignment `let` temporaries (not re-evaluating `lo + hi` after `hi = mid`!).
+  const ifBlock = compiled.fragmentWgsl.match(/if \([^)]+\) \{([\s\S]*?)\} else \{/)?.[1] ?? '';
+  assert.ok(ifBlock.length > 0, 'expected if/else block in WGSL');
+  assert.doesNotMatch(ifBlock, /0\.5/, 'must not recompute mid/sampleUv/dz after hi.assign(mid)');
+  assert.doesNotMatch(ifBlock, /0\.35/, 'must not recompute dz after hi.assign(mid)');
+  assertNagaValid(compiled, 'TSL binary-search exprCache preservation');
 });

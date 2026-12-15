@@ -11,6 +11,15 @@ import { normalView } from './tsl-compiler.mjs';
 let _matId = 1;
 const DEFAULT_ON_BEFORE_COMPILE = function () {};
 
+function _cloneUserData(u) {
+  if (!u || typeof u !== 'object') return {};
+  try {
+    return JSON.parse(JSON.stringify(u));
+  } catch {
+    return { ...u };
+  }
+}
+
 export class Material extends EventDispatcher {
   constructor(params) {
     super();
@@ -40,6 +49,7 @@ export class Material extends EventDispatcher {
     this.polygonOffsetUnits = 0;
     this.dithering = false;
     this.alphaTest = 0;
+    this.alphaToCoverage = false;
     this.premultipliedAlpha = false;
     this.forceSinglePass = false;
     this.toneMapped = true;
@@ -66,11 +76,38 @@ export class Material extends EventDispatcher {
     }
   }
   copy(src) {
-    this.name = src.name; this.blending = src.blending; this.side = src.side;
-    this.vertexColors = src.vertexColors; this.opacity = src.opacity; this.transparent = src.transparent;
-    this.alphaHash = src.alphaHash; this.depthFunc = src.depthFunc; this.depthTest = src.depthTest;
-    this.depthWrite = src.depthWrite; this.alphaTest = src.alphaTest; this.toneMapped = src.toneMapped;
-    this.visible = src.visible; this.onBeforeCompile = src.onBeforeCompile;
+    this.name = src.name;
+    this.blending = src.blending;
+    this.side = src.side;
+    this.vertexColors = src.vertexColors;
+    this.opacity = src.opacity;
+    this.transparent = src.transparent;
+    this.alphaHash = src.alphaHash;
+    this.blendSrc = src.blendSrc;
+    this.blendDst = src.blendDst;
+    this.blendEquation = src.blendEquation;
+    this.blendSrcAlpha = src.blendSrcAlpha;
+    this.blendDstAlpha = src.blendDstAlpha;
+    this.blendEquationAlpha = src.blendEquationAlpha;
+    this.depthFunc = src.depthFunc;
+    this.depthTest = src.depthTest;
+    this.depthWrite = src.depthWrite;
+    this.colorWrite = src.colorWrite;
+    this.stencilWrite = src.stencilWrite;
+    this.clippingPlanes = Array.isArray(src.clippingPlanes) ? src.clippingPlanes.map((p) => (typeof p?.clone === 'function' ? p.clone() : p)) : src.clippingPlanes;
+    this.clipShadows = src.clipShadows;
+    this.polygonOffset = src.polygonOffset;
+    this.polygonOffsetFactor = src.polygonOffsetFactor;
+    this.polygonOffsetUnits = src.polygonOffsetUnits;
+    this.dithering = src.dithering;
+    this.alphaTest = src.alphaTest;
+    this.alphaToCoverage = Boolean(src.alphaToCoverage);
+    this.premultipliedAlpha = src.premultipliedAlpha;
+    this.forceSinglePass = src.forceSinglePass;
+    this.toneMapped = src.toneMapped;
+    this.visible = src.visible;
+    this.userData = _cloneUserData(src.userData);
+    this.onBeforeCompile = src.onBeforeCompile;
     if (src.defines) this.defines = { ...src.defines };
     return this;
   }
@@ -93,7 +130,7 @@ export class MeshBasicMaterial extends Material {
     this.fog = true;
     if (params) this.setValues(params);
   }
-  copy(s) { super.copy(s); this.color.copy(s.color); this.map = s.map; this.alphaMap = s.alphaMap; this.aoMap = s.aoMap; this.aoMapIntensity = s.aoMapIntensity; this.wireframe = s.wireframe; return this; }
+  copy(s) { super.copy(s); this.color.copy(s.color); this.map = s.map; this.alphaMap = s.alphaMap; this.aoMap = s.aoMap; this.aoMapIntensity = s.aoMapIntensity; this.envMap = s.envMap; this.wireframe = s.wireframe; this.fog = s.fog; return this; }
 }
 
 export class MeshStandardMaterial extends Material {
@@ -132,11 +169,15 @@ export class MeshStandardMaterial extends Material {
   copy(s) {
     super.copy(s);
     this.color.copy(s.color); this.roughness = s.roughness; this.metalness = s.metalness;
-    this.map = s.map; this.aoMap = s.aoMap; this.aoMapIntensity = s.aoMapIntensity;
+    this.map = s.map; this.lightMap = s.lightMap; this.lightMapIntensity = s.lightMapIntensity;
+    this.aoMap = s.aoMap; this.aoMapIntensity = s.aoMapIntensity;
     this.emissive.copy(s.emissive); this.emissiveIntensity = s.emissiveIntensity; this.emissiveMap = s.emissiveMap;
-    this.normalMap = s.normalMap; this.normalScale.copy(s.normalScale);
+    this.bumpMap = s.bumpMap; this.bumpScale = s.bumpScale;
+    this.normalMap = s.normalMap; this.normalMapType = s.normalMapType; this.normalScale.copy(s.normalScale);
+    this.displacementMap = s.displacementMap; this.displacementScale = s.displacementScale;
     this.roughnessMap = s.roughnessMap; this.metalnessMap = s.metalnessMap; this.alphaMap = s.alphaMap;
-    this.envMap = s.envMap; this.envMapIntensity = s.envMapIntensity; this.flatShading = s.flatShading;
+    this.envMap = s.envMap; this.envMapIntensity = s.envMapIntensity;
+    this.wireframe = s.wireframe; this.flatShading = s.flatShading; this.fog = s.fog;
     return this;
   }
 }

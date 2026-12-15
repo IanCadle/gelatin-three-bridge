@@ -19,6 +19,11 @@ import {
   computeMotionDelta,
   evaluateVisualParity,
   renderComparisonPng,
+  summarizeTimingSamples,
+  countIntervalsOver,
+  classifyAuditErrors,
+  evaluateAuditGate,
+  evaluateHonestPerformance,
 } from './verify-metrics.mjs';
 
 import {
@@ -511,5 +516,194 @@ describe('gelatin-verify-convert.mjs — Gates 1, 2, 3, 4 & 5 Pure Evaluators & 
     assert.deepEqual(abba.schedule, ['Ref_A1', 'Cand_B1', 'Cand_B2', 'Ref_A2']);
     assert.ok(abba.speedup.gpuMedianRatio >= 3.8 && abba.speedup.gpuMedianRatio <= 4.1);
     assert.equal(abba.candidate.drawCalls, 12);
+    assert.equal(abba.pass, true);
+  });
+
+  it('Hard audit gate rejects visually identical frames when any shader, console, or WebGPU error is logged', () => {
+    const ref = renderSyntheticScene(128, 128);
+    const vis = evaluateVisualParity(ref, ref, 128, 128);
+    assert.equal(vis.pass, true);
+
+    const cleanGate = evaluateAuditGate({ visual: vis, errors: [], webgpuUncapturedErrors: [] });
+    assert.equal(cleanGate.pass, true);
+    assert.deepEqual(cleanGate.missedChecks, []);
+
+    // Reproduces ProcThreeTree Bark: 0.995 MS-SSIM visual match MUST FAIL when Naga reports UnknownVariable("objectNormal")!
+    const shaderErrGate = evaluateAuditGate({
+      visual: vis,
+      errors: [{ type: 'console.error', text: 'GLSL->WGSL compile failed: UnknownVariable("objectNormal")' }],
+    });
+    assert.equal(shaderErrGate.pass, false);
+    assert.equal(shaderErrGate.checks.zeroErrors, false);
+    assert.equal(shaderErrGate.checks.zeroShaderErrors, false);
+    assert.ok(shaderErrGate.missedChecks.includes('zeroShaderErrors'));
+
+    const webgpuErrGate = evaluateAuditGate({
+      visual: vis,
+      webgpuUncapturedErrors: ['Validation error: bind group layout mismatch'],
+    });
+    assert.equal(webgpuErrGate.pass, false);
+    assert.equal(webgpuErrGate.checks.zeroWebgpuErrors, false);
+
+    // Verify error classifier buckets
+    const cls = classifyAuditErrors([
+      { type: 'console.error', text: 'GLSL->WGSL compile failed' },
+      { type: 'webgpu-uncaptured', text: 'WGSL validation error' },
+      { type: 'window-error', text: 'ReferenceError: x is not defined' },
+    ]);
+    assert.equal(cls.total, 3);
+    assert.equal(cls.shaderErrorCount, 2);
+    assert.equal(cls.webgpuErrorCount, 1);
+    assert.equal(cls.consoleErrorCount, 1);
+    assert.equal(cls.pageErrorCount, 1);
+  });
+
+  it('Honest performance evaluator separates 48-frame batch, single-frame, CPU submit, and paced rAF (never fakes rAF speedup)', () => {
+    // Reproduces Kōenji sunset: both hold ~60 FPS paced rAF, yet Gelatin batch (9.32 ms) is 2.53x slower than Three.js (3.68 ms)
+    const abba = aggregateAbbaReceipt([
+      {
+        role: 'reference', label: 'T1',
+        batchMsPerFrame: 3.80, batchCpuMsPerFrame: 1.25,
+        singleFrameMsSamples: [5.8, 5.9, 6.0, 6.1], cpuSubmitMsSamples: [1.2, 1.3, 1.3, 1.4],
+        pacedRaf: { draws: 120, fps: 59.9, intervalsOver25ms: 0 }, startupMs: 7740, errors: [],
+      },
+      {
+        role: 'candidate', label: 'G1',
+        batchMsPerFrame: 8.97, batchCpuMsPerFrame: 8.85,
+        singleFrameMsSamples: [14.4, 14.5, 14.7, 14.9], cpuSubmitMsSamples: [9.3, 9.5, 9.5, 9.7],
+        pacedRaf: { draws: 120, fps: 59.7, intervalsOver25ms: 2 }, startupMs: 17490, errors: [],
+      },
+      {
+        role: 'candidate', label: 'G2',
+        batchMsPerFrame: 9.67, batchCpuMsPerFrame: 9.55,
+        singleFrameMsSamples: [14.3, 14.6, 14.6, 15.0], cpuSubmitMsSamples: [9.2, 9.5, 9.6, 9.8],
+        pacedRaf: { draws: 120, fps: 60.0, intervalsOver25ms: 1 }, startupMs: 17510, errors: [],
+      },
+      {
+        role: 'reference', label: 'T2',
+        batchMsPerFrame: 3.56, batchCpuMsPerFrame: 1.30,
+        singleFrameMsSamples: [5.7, 5.9, 6.0, 6.2], cpuSubmitMsSamples: [1.2, 1.3, 1.3, 1.4],
+        pacedRaf: { draws: 120, fps: 60.1, intervalsOver25ms: 0 }, startupMs: 8850, errors: [],
+      },
+    ]);
+
+    assert.equal(abba.methodology, 'honest-gpu-fenced-v2');
+    assert.equal(abba.pass, true);
+    assert.equal(abba.reference.batchMsPerFrame, 3.68);
+    assert.equal(abba.candidate.batchMsPerFrame, 9.32);
+    // G/T > 1 honestly shows Gelatin is 2.53x slower on batch despite both pacing at 60 FPS!
+    assert.ok(Math.abs(abba.speedup.batchRatioGT - 2.533) < 0.01, `Expected G/T ~2.533, got ${abba.speedup.batchRatioGT}`);
+    assert.equal(abba.reference.cpuSubmitMs, 1.3);
+    assert.equal(abba.candidate.cpuSubmitMs, 9.5);
+    assert.equal(abba.candidate.pacedRaf.intervalsOver25ms, 3);
+    assert.equal(abba.reference.pacedRaf.intervalsOver25ms, 0);
+
+    // Any error during candidate ABBA run must fail Gate 5
+    const failedAbba = aggregateAbbaReceipt([
+      { role: 'reference', label: 'T1', batchMsPerFrame: 4.0, errors: [] },
+      { role: 'candidate', label: 'G1', batchMsPerFrame: 3.0, errors: [{ type: 'console.error', text: 'GLSL->WGSL compile failed' }] },
+    ]);
+    assert.equal(failedAbba.pass, false);
+    assert.equal(failedAbba.zeroErrors, false);
+
+    // Pure helpers sanity
+    assert.equal(countIntervalsOver([0, 16.6, 33.2, 62.0, 78.6, 110.0], 25), 2);
+    const stats = summarizeTimingSamples([1, 2, 3, 4, 5]);
+    assert.equal(stats.median, 3);
+    assert.equal(stats.mean, 3);
+  });
+
+  it('Gate 1 + Gate 2 VM harness invokes real WebGL2 fenceSync + WebGPU queue wait and separates batch vs paced rAF', async () => {
+    let realClockMs = 0;
+    let fenceCalls = 0, deleteSyncCalls = 0, queueWaits = 0, rafCounter = 0;
+    const rafGaps = [16.6, 16.6, 32.0, 16.6, 16.6, 29.0, 16.6, 16.6, 16.6, 16.6, 16.6, 16.6];
+
+    const box = {
+      Math: Object.create(Math),
+      Date: { now: () => 1700000000000 },
+      performance: { now: () => realClockMs, getEntriesByType: () => [] },
+      console: { error: () => {} },
+      document: { scripts: [] },
+      HTMLCanvasElement: function HTMLCanvasElement() {},
+      GPUAdapter: function GPUAdapter() {},
+      addEventListener() {},
+      setTimeout: (fn, ms) => { if (ms === 0) Promise.resolve().then(fn); return 1; },
+      clearTimeout: () => {},
+      requestAnimationFrame: (cb) => {
+        const gap = rafGaps[rafCounter % rafGaps.length];
+        rafCounter++;
+        realClockMs += gap;
+        Promise.resolve().then(() => cb(realClockMs));
+        return rafCounter;
+      },
+      cancelAnimationFrame: () => {},
+    };
+    box.HTMLCanvasElement.prototype.getContext = function getContext(type) {
+      if (type === 'webgl2') {
+        return {
+          SYNC_GPU_COMMANDS_COMPLETE: 0x9117,
+          TIMEOUT_EXPIRED: 0x911b,
+          CONDITION_SATISFIED: 0x911c,
+          fenceSync() { fenceCalls++; return { id: fenceCalls }; },
+          flush() {},
+          clientWaitSync() { realClockMs += 2.0; return 0x911c; },
+          deleteSync() { deleteSyncCalls++; },
+          finish() {},
+        };
+      }
+      return { kind: type };
+    };
+    box.GPUAdapter.prototype.requestDevice = async function requestDevice() {
+      return {
+        queue: {
+          async onSubmittedWorkDone() { queueWaits++; realClockMs += 1.5; },
+        },
+        addEventListener() {},
+        createBuffer: (d) => ({ size: d.size, destroy() {} }),
+        createTexture: (d) => ({ desc: d, destroy() {} }),
+      };
+    };
+    box.globalThis = box;
+
+    vm.runInNewContext(buildGate1ProvenanceScript({ role: 'candidate' }), box);
+    vm.runInNewContext(buildGate2LockstepScript({ seed: 1592606784, defaultDtMs: 1000 / 60 }), box);
+
+    // Create both a WebGL2 context and a WebGPU device to exercise both explicit fences
+    const canvas = Object.create(box.HTMLCanvasElement.prototype);
+    canvas.getContext('webgl2');
+    const adapter = Object.create(box.GPUAdapter.prototype);
+    await adapter.requestDevice();
+
+    // Trap console.error shader failure
+    box.console.error('GLSL->WGSL compile failed: UnknownVariable("objectNormal")');
+    assert.equal(box.__GELATIN_VERIFY_PROVENANCE__.shaderErrors.length, 1);
+
+    // Simulated app render loop: 0.8 ms CPU work inside render()
+    const loop = () => {
+      realClockMs += 0.8;
+      box.requestAnimationFrame(loop);
+    };
+    box.requestAnimationFrame(loop);
+
+    const res = await box.__gelatinMeasureHonestTiming({
+      warmupFrames: 4,
+      pacedFrames: 12,
+      batchFrames: 8,
+      singleFrames: 8,
+    });
+
+    assert.ok(fenceCalls >= 10, `Expected WebGL2 fenceSync calls, got ${fenceCalls}`);
+    assert.equal(deleteSyncCalls, fenceCalls, 'Every WebGL2 fenceSync must be deleted');
+    assert.ok(queueWaits >= 10, `Expected WebGPU queue waits, got ${queueWaits}`);
+    assert.equal(res.batchFrames, 8);
+    assert.equal(res.singleFrameMsSamples.length, 8);
+    assert.equal(res.cpuSubmitMsSamples.length, 8);
+    // Batch cost (8 * 0.8 + 2.0 + 1.5) / 8 = ~1.238 ms/frame — completely unpolluted by 16.6 ms rAF pacing!
+    assert.ok(res.batchMsPerFrame < 2.0, `Batch ms/frame must NOT include 16.6ms rAF waits (got ${res.batchMsPerFrame})`);
+    assert.ok(Math.abs(res.batchCpuMsPerFrame - 0.8) < 0.05, `Expected ~0.8ms batch CPU submit, got ${res.batchCpuMsPerFrame}`);
+    assert.ok(Math.abs(res.cpuSubmitMsSamples[0] - 0.8) < 0.05);
+    assert.ok(Math.abs(res.singleFrameMsSamples[0] - 4.3) < 0.05, `Expected 0.8 + 2.0 + 1.5 = 4.3ms single-frame, got ${res.singleFrameMsSamples[0]}`);
+    assert.equal(res.pacedRaf.draws, 12);
+    assert.equal(res.pacedRaf.intervalsOver25ms, 2);
   });
 });

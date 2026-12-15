@@ -31,6 +31,25 @@ const _projScreenMat = new Matrix4();
 const _tmpSphere = new Sphere();
 const _ZERO_SOFTBOXES = Object.freeze([]);
 const _ZERO_ENV_HDRI = Object.freeze({ width: 4, height: 2, data: new Float32Array(4 * 2 * 4) });
+const _EMPTY_RT_LIGHT_INFO = Object.freeze({
+  scene: null,
+  sunLight: null,
+  environmentIntensity: 1,
+  hasSun: false,
+  sunDir: Object.freeze([0.4, 0.8, 0.4]),
+  sunColor: Object.freeze([1, 1, 1]),
+  sunIntensity: 0,
+  rimDir: Object.freeze([0, 1, 0]),
+  rimColor: Object.freeze([0, 0, 0]),
+  ambientColor: Object.freeze([0, 0, 0]),
+  hemiSkyColor: Object.freeze([0, 0, 0]),
+  hemiGroundColor: Object.freeze([0, 0, 0]),
+  fogType: null,
+  fogColor: Object.freeze([0, 0, 0]),
+  fogDensity: 0,
+  fogNear: 1,
+  fogFar: 1000,
+});
 const _texMeanCache = new WeakMap();
 let _meanCanvas = null;
 let _meanCtx = null;
@@ -488,11 +507,11 @@ export class WebGLRenderer {
     this.reversedDepthBuffer = Boolean(parameters.reversedDepthBuffer);
     this.shadowMap = { enabled: false, type: 2, autoUpdate: true, needsUpdate: false };
     this.info = {
-      render: { frame: 0, calls: 0, triangles: 0, points: 0, lines: 0 },
+      render: { frame: 0, calls: 0, drawCalls: 0, triangles: 0, points: 0, lines: 0 },
       memory: { geometries: 0, textures: 0 },
       programs: [],
       autoReset: true,
-      reset() { this.render.calls = 0; this.render.triangles = 0; this.render.points = 0; this.render.lines = 0; },
+      reset() { this.render.calls = 0; this.render.drawCalls = 0; this.render.triangles = 0; this.render.points = 0; this.render.lines = 0; },
     };
     this.capabilities = {
       isWebGL2: true, maxTextures: 16, maxVertexTextures: 16, maxTextureSize: 8192,
@@ -666,7 +685,36 @@ export class WebGLRenderer {
     this._activePreHookBound = Boolean(preLightingHook);
     this._activePreHookKind = this._nativePostFx.unrealBloomPass ? 'bloom' : (useNeutralHook ? 'neutral' : 'none');
 
+    const gpuProm = (async () => {
+      const windows = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
+      const adapter = (await navigator.gpu.requestAdapter(windows ? undefined : { powerPreference: this.parameters.powerPreference ?? 'high-performance' }))
+        ?? (windows ? null : await navigator.gpu.requestAdapter());
+      if (!adapter) throw new Error('No WebGPU adapter');
+      const has = adapter.limits ?? {}, requiredLimits = {};
+      for (const [name, standard, most] of [
+        ['maxTextureArrayLayers', 256, 2048],
+        ['maxTextureDimension2D', 8192, 8192],
+        ['maxStorageBufferBindingSize', 134217728, 1073741824],
+        ['maxBufferSize', 268435456, 2147483648],
+      ]) {
+        if (has[name] > standard && most > standard) requiredLimits[name] = Math.min(most, has[name]);
+      }
+      const wantedFeatures = [
+        'texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc',
+        'subgroups', 'shader-f16', 'primitive-index',
+        'rg11b10ufloat-renderable', 'float32-filterable',
+        ...(this.parameters.trackTimestamp ? ['timestamp-query'] : []),
+      ];
+      const requiredFeatures = wantedFeatures.filter((f) => adapter.features?.has?.(f));
+      const desc = {};
+      if (Object.keys(requiredLimits).length) desc.requiredLimits = requiredLimits;
+      if (requiredFeatures.length) desc.requiredFeatures = requiredFeatures;
+      const device = await adapter.requestDevice(desc);
+      return { adapter, device, ownsDevice: true };
+    })();
+
     const g4 = new WebGpuCinemaRenderer({
+      gpu: gpuProm,
       alphaMode: this.parameters.alpha ? 'premultiplied' : 'opaque',
       msaa: wantMsaa,
       ssao: Boolean(this._nativePostFx.ssao),
@@ -719,6 +767,7 @@ export class WebGLRenderer {
       this._g4Renderer = g4;
       this._g4ToneApplied = toneName;
       this._customPassMgr = customMgr;
+      this.backend.trackTimestamp = customMgr.setTrackTimestamp(Boolean(this.parameters.trackTimestamp));
       // Apply any setSize() / setPixelRatio() that occurred while g4.init() was in-flight!
       const curBw = Math.max(1, Math.round(this._width * this._pixelRatio));
       const curBh = Math.max(1, Math.round(this._height * this._pixelRatio));
@@ -869,9 +918,13 @@ export class WebGLRenderer {
       for (const m of mats) {
         if (!m) continue;
         if (m.isNodeMaterial) {
+          const isInstanced = Boolean(obj.isInstancedMesh);
+          const hasInstanceColor = Boolean(isInstanced && obj.instanceColor);
           this._customPassMgr._getOrCompileTsl(m, {
             isQuadPass: false,
             isDepthPass: false,
+            isInstanced,
+            hasInstanceColor,
             scene,
             renderer: this,
             hasSunShadow: Boolean(obj.receiveShadow && sunLightObj?.shadow?.map?.depthTexture),
@@ -891,6 +944,10 @@ export class WebGLRenderer {
   compile(scene, camera) { this.compileAsync(scene, camera); }
 
   async resolveTimestampsAsync() {
+    if (this._customPassMgr?.hasTimestampResults?.()) {
+      this._lastTimestampMs = await this._customPassMgr.resolveTimestampMs();
+      return this._lastTimestampMs;
+    }
     const tel = this._g4Renderer?.getTelemetry?.();
     this._lastTimestampMs = tel?.frameMs ?? tel?.cpuSubmitMs ?? 0;
     return this._lastTimestampMs;
@@ -1154,10 +1211,13 @@ export class WebGLRenderer {
       if (this._customPassMgr) {
         this._customPassMgr.queueQuadPass(quadMesh, this, this._renderTarget);
       }
+      this.info.render.calls++;
+      this.info.render.drawCalls++;
+      this.info.render.triangles += 1;
+      if (!this._renderTarget) this.info.render.frame++;
     }
-    this._publishTelemetry();
-    // Eagerly kick off WebGPU + WASM initialization immediately at construction so frame 0 renders synchronously!
-    if (typeof navigator !== 'undefined' && navigator.gpu && this.domElement?.getContext) {
+    if (!this._g4Renderer && !this._g4InitProm && typeof navigator !== 'undefined' && navigator.gpu && this.domElement?.getContext) {
+      this._publishTelemetry();
       this.init().catch(() => {});
     }
   }
@@ -1232,21 +1292,21 @@ export class WebGLRenderer {
         : [this._clearColor.r, this._clearColor.g, this._clearColor.b],
     }));
 
-    const lights = [];
+    const lights = this._syncLights ?? (this._syncLights = []); lights.length = 0;
     let sunDir = null, sunColor = [1, 1, 1], sunIntensity = 0, sunCastShadow = false, sunLightObj = null;
     let rimDir = null, rimColor = [0, 0, 0];
     let ambR = 0, ambG = 0, ambB = 0;
     let hemiSkyR = 0, hemiSkyG = 0, hemiSkyB = 0;
     let hemiGndR = 0, hemiGndG = 0, hemiGndB = 0;
     let fastDraws = 0, customDraws = 0, fieldDraws = 0, clodMeshes = 0, totalTris = 0;
-    const coalesceBuckets = new Map();
+    const coalesceBuckets = this._syncCoalesce ?? (this._syncCoalesce = new Map()); coalesceBuckets.clear();
     const seenFastIds = this._seenFastIds; seenFastIds.clear();
     const activeCustomObjIds = this._activeCustomIds; activeCustomObjIds.clear();
     const dirtyPosIds = this._dirtyPosIds; dirtyPosIds.length = 0;
     let dirtyPosCount = 0;
-    const customQueue = [];
-    const newFastQueue = [];
-    const dirtyMatQueue = [];
+    const customQueue = this._syncCustomQueue ?? (this._syncCustomQueue = []); customQueue.length = 0;
+    const newFastQueue = this._syncNewFast ?? (this._syncNewFast = []); newFastQueue.length = 0;
+    const dirtyMatQueue = this._syncDirtyMat ?? (this._syncDirtyMat = []); dirtyMatQueue.length = 0;
     let fastTopologyChanged = false;
     const matVerKey = (m) => {
       if (!m) return 0;
@@ -1676,7 +1736,7 @@ export class WebGLRenderer {
     const hasFog = Boolean(scene.fog?.isFogExp2 || scene.fog?.isFog);
     const fogRgb = hasFog ? [scene.fog.color.r, scene.fog.color.g, scene.fog.color.b] : null;
     const envPatch = {
-      preset: hasFog ? 'day' : 'studio',
+      preset: hasFog ? 'outdoor' : 'studio',
       softboxes: _ZERO_SOFTBOXES,
       vignette: 0,
       exposure: calibratedExposure,
@@ -1761,17 +1821,57 @@ export class WebGLRenderer {
     this._publishTelemetry();
 
     this.info.render.frame++;
-    this.info.render.calls = this._telemetry.totalDrawCalls;
-    this.info.render.triangles = totalTris;
-    this.info.memory.geometries = this._g4Objects.size;
+    if (this.info.autoReset) {
+      this.info.render.calls = this._telemetry.totalDrawCalls;
+      this.info.render.drawCalls = this._telemetry.totalDrawCalls;
+      this.info.render.triangles = totalTris;
+    } else {
+      this.info.render.calls += this._telemetry.totalDrawCalls;
+      this.info.render.drawCalls += this._telemetry.totalDrawCalls;
+      this.info.render.triangles += totalTris;
+    }
+    this.info.memory.geometries = Math.max(this._g4Objects.size, this._customPassMgr?._geomCache?.size ?? 0);
+    this.info.memory.textures = this._customPassMgr?._textureCache?.size ?? 0;
   }
 
   _renderOffscreenTarget(scene, camera, rt) {
     if (!scene || !rt || !this._customPassMgr) return;
+    // Ultra-lean zero-allocation fast path for single-mesh ShaderMaterial/RawShaderMaterial fullscreen passes (FFT, PostFX, Underwater, WaterQuery!)
+    const singleObj = scene.isMesh
+      ? (scene.children.length === 0 ? scene : null)
+      : (scene.isScene && !scene.overrideMaterial && scene.children.length === 1 && scene.children[0]?.isMesh && scene.children[0].children.length === 0 ? scene.children[0] : null);
+    const singleMat = singleObj && !Array.isArray(singleObj.material) ? singleObj.material : null;
+    if (singleObj && singleMat && singleObj.visible && singleMat.visible !== false
+      && (singleMat.isRawShaderMaterial || singleMat.isShaderMaterial) && !singleMat.isNodeMaterial
+      && (!camera?.layers || !singleObj.layers || camera.layers.test(singleObj.layers))) {
+      const geom = singleObj.geometry;
+      if (geom?.attributes?.position) {
+        if (scene.matrixWorldAutoUpdate !== false && (scene._localDirty || singleObj._localDirty || singleObj._worldVersion === 0)) {
+          scene.updateMatrixWorld();
+        }
+        if (camera && (camera._localDirty || camera._g4InvVer !== camera._worldVersion)) {
+          camera.updateMatrixWorld();
+          camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+          camera._g4InvVer = camera._worldVersion;
+        }
+        scene.onBeforeRender?.(this, scene, camera, rt);
+        singleObj.onBeforeRender?.(this, scene, camera, geom, singleMat, null);
+        const item = this._customPassMgr.queueObject(singleObj, geom, singleMat, camera, this, _EMPTY_RT_LIGHT_INFO, rt);
+        singleObj.onAfterRender?.(this, scene, camera, geom, singleMat, null);
+        const one = this._rtSingleDraw ?? (this._rtSingleDraw = []);
+        one.length = 0;
+        if (item) one.push(item);
+        const co = this._rtClearOpts ?? (this._rtClearOpts = { autoClear: true, autoClearColor: true, autoClearDepth: true });
+        co.autoClear = this.autoClear; co.autoClearColor = this.autoClearColor; co.autoClearDepth = this.autoClearDepth;
+        this._customPassMgr.renderToRenderTarget(rt, one, this._clearColor, this._clearAlpha, this._activeCubeFace, this.reversedDepthBuffer, co);
+        return;
+      }
+    }
     if (scene.matrixWorldAutoUpdate !== false) scene.updateMatrixWorld();
     if (camera) {
       camera.updateMatrixWorld();
       camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+      camera._g4InvVer = camera._worldVersion;
     }
     scene.onBeforeRender?.(this, scene, camera, rt);
     let sunDir = null, sunColor = [1, 1, 1], sunIntensity = 0, sunLightObj = null;
@@ -1779,7 +1879,10 @@ export class WebGLRenderer {
     let ambR = 0, ambG = 0, ambB = 0;
     let hemiSkyR = 0, hemiSkyG = 0, hemiSkyB = 0;
     let hemiGndR = 0, hemiGndG = 0, hemiGndB = 0;
-    const drawList = [];
+    const drawObjs = this._rtDrawObjs ?? (this._rtDrawObjs = []);
+    const drawGeoms = this._rtDrawGeoms ?? (this._rtDrawGeoms = []);
+    const drawMats = this._rtDrawMats ?? (this._rtDrawMats = []);
+    drawObjs.length = 0; drawGeoms.length = 0; drawMats.length = 0;
     scene.traverseVisible((obj) => {
       if (obj.isDirectionalLight) {
         const p = obj.getWorldPosition(_tmpV3a);
@@ -1817,7 +1920,9 @@ export class WebGLRenderer {
       if (!geom?.attributes?.position) return;
       const mat = scene.overrideMaterial ?? (Array.isArray(obj.material) ? obj.material[0] : obj.material);
       if (!mat || mat.visible === false) return;
-      drawList.push({ obj, geom, mat });
+      drawObjs.push(obj);
+      drawGeoms.push(geom);
+      drawMats.push(mat);
     });
 
     if (!rt.isCubeRenderTarget && scene.isScene && rt.width >= 64 && rt.height >= 64 && (!camera?.layers || camera.layers.mask === 1)) {
@@ -1852,9 +1957,11 @@ export class WebGLRenderer {
     );
     if (wantsShadowUpdate) {
       this._customPassMgr.beginShadowUpdate();
-      for (let i = 0; i < drawList.length; i++) {
-        const { obj, geom, mat } = drawList[i];
+      for (let i = 0; i < drawObjs.length; i++) {
+        const obj = drawObjs[i];
         if (!obj.castShadow) continue;
+        const geom = drawGeoms[i];
+        const mat = drawMats[i];
         const topo = obj.isPoints ? 'point-list' : (obj.isLineSegments || obj.isLine) ? 'line-list' : 'triangle-list';
         this._customPassMgr.queueShadowCaster(obj, geom, mat, camera, this, sceneLightInfo, topo, false, !mat.isNodeMaterial);
       }
@@ -1866,27 +1973,46 @@ export class WebGLRenderer {
       }
     }
 
-    const rtCustomDraws = [];
-    for (let i = 0; i < drawList.length; i++) {
-      const { obj, geom, mat } = drawList[i];
+    this._customPassMgr.prepareCameraLights(camera, sceneLightInfo);
+    const rtCustomDraws = this._rtCustomDraws ?? (this._rtCustomDraws = []);
+    rtCustomDraws.length = 0;
+    for (let i = 0; i < drawObjs.length; i++) {
+      const obj = drawObjs[i], geom = drawGeoms[i], mat = drawMats[i];
       obj.onBeforeRender?.(this, scene, camera, geom, mat, null);
       const item = this._customPassMgr.queueObject(obj, geom, mat, camera, this, sceneLightInfo, rt);
       if (item) rtCustomDraws.push(item);
       obj.onAfterRender?.(this, scene, camera, geom, mat, null);
     }
+    const co = this._rtClearOpts ?? (this._rtClearOpts = { autoClear: true, autoClearColor: true, autoClearDepth: true });
+    co.autoClear = this.autoClear; co.autoClearColor = this.autoClearColor; co.autoClearDepth = this.autoClearDepth;
     this._customPassMgr.renderToRenderTarget(
-      rt, rtCustomDraws, this._clearColor, this._clearAlpha, this._activeCubeFace, this.reversedDepthBuffer,
-      { autoClear: this.autoClear, autoClearColor: this.autoClearColor, autoClearDepth: this.autoClearDepth },
+      rt, rtCustomDraws, this._clearColor, this._clearAlpha, this._activeCubeFace, this.reversedDepthBuffer, co,
     );
     if (!rt.isCubeRenderTarget && scene.isScene) {
       let tslCount = 0;
-      for (let i = 0; i < rtCustomDraws.length; i++) if (rtCustomDraws[i].mat?.isNodeMaterial) tslCount++;
+      let rtTris = 0;
+      for (let i = 0; i < rtCustomDraws.length; i++) {
+        const it = rtCustomDraws[i];
+        if (it.mat?.isNodeMaterial) tslCount++;
+        if (it.topology === 'triangle-list') {
+          const ic = Math.max(1, it.drawState?.instanceCount ?? 1);
+          rtTris += Math.floor((it.drawCount ?? 0) / 3) * ic;
+        }
+      }
       this._telemetry.customShaderDraws = rtCustomDraws.length;
       this._telemetry.fieldGraphDraws = tslCount;
       this._telemetry.drawCalls = { fastPath: 0, tsl: tslCount, glslBridge: Math.max(0, rtCustomDraws.length - tslCount), syncBake: 0 };
       this._telemetry.totalDrawCalls = rtCustomDraws.length;
+      this._telemetry.triangles = rtTris;
       this._telemetry.frames++;
       this._publishTelemetry();
+      if (this.info.autoReset) this.info.reset();
+      this.info.render.frame++;
+      this.info.render.calls += rtCustomDraws.length;
+      this.info.render.drawCalls += rtCustomDraws.length;
+      this.info.render.triangles += rtTris;
+      this.info.memory.geometries = Math.max(this._g4Objects.size, this._customPassMgr?._geomCache?.size ?? 0);
+      this.info.memory.textures = this._customPassMgr?._textureCache?.size ?? 0;
     }
   }
 

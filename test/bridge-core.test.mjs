@@ -793,6 +793,133 @@ describe('@gelatin/three-bridge C1 Core Suite', () => {
     qa.rotateTowards(qb, Math.PI / 4);
     approx(qa.angleTo(qb), Math.PI / 4, 1e-4);
 
+    // Wave 15A-1: ShadowMaterial shadow_vert declares objectNormal via beginnormal_vertex before shadowmap_vertex
+    // and shadowmap_vertex guards zero-length normals safely when USE_SHADOW_NORMAL_BIAS is active.
+    assert.ok(THREE.ShaderChunk.shadow_vert.includes('#include <beginnormal_vertex>'));
+    assert.ok(THREE.ShaderChunk.shadow_vert.includes('#include <defaultnormal_vertex>'));
+    assert.ok(
+      THREE.ShaderChunk.shadow_vert.indexOf('#include <beginnormal_vertex>')
+        < THREE.ShaderChunk.shadow_vert.indexOf('#include <shadowmap_vertex>'),
+    );
+    assert.match(THREE.ShaderChunk.shadowmap_vertex, /g4ShNrmLen\s*>\s*1e-6/);
+
     renderer.dispose();
+  });
+
+  it('Wave 15A-2: orphan-free Scene.updateMatrixWorld, Material.copy userData/flags, InstancedMesh.clone, Box3.distanceToPoint, OrbitControls zero-warning, info.render.drawCalls & vite fs.allow', async () => {
+    // 1. Material.copy() / clone() preserves userData (mutation-isolated) + polygonOffset + blend + colorWrite + alphaToCoverage + fog
+    const srcMat = new THREE.MeshStandardMaterial({
+      color: 0xced3cf,
+      roughness: 0.29,
+      metalness: 0.76,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+      colorWrite: false,
+      fog: false,
+    });
+    srcMat.alphaToCoverage = true;
+    srcMat.userData = { finish: 'paint', organic: true, sway: true, atlasEmissive: true };
+    const clonedMat = srcMat.clone();
+    assert.deepEqual(clonedMat.userData, { finish: 'paint', organic: true, sway: true, atlasEmissive: true });
+    clonedMat.userData.finish = 'mutated';
+    assert.equal(srcMat.userData.finish, 'paint', 'Material.copy must not alias userData');
+    assert.equal(clonedMat.polygonOffset, true);
+    assert.equal(clonedMat.polygonOffsetFactor, -1);
+    assert.equal(clonedMat.polygonOffsetUnits, -2);
+    assert.equal(clonedMat.colorWrite, false);
+    assert.equal(clonedMat.alphaToCoverage, true);
+    assert.equal(clonedMat.fog, false);
+
+    // 2. InstancedMesh.clone(false) preserves count, instanceMatrix, instanceColor, boundingBox & boundingSphere
+    const studGeom = new THREE.CylinderGeometry(0.01, 0.013, 0.005, 8);
+    const origInst = new THREE.InstancedMesh(studGeom, srcMat, 5);
+    origInst.count = 3;
+    const m = new THREE.Matrix4();
+    origInst.setMatrixAt(0, m.makeTranslation(1, 0, 2));
+    origInst.setMatrixAt(1, m.makeTranslation(3, 0, 4));
+    origInst.setMatrixAt(2, m.makeTranslation(5, 0, 6));
+    origInst.setColorAt(1, new THREE.Color(0.2, 0.4, 0.6));
+    origInst.computeBoundingBox();
+    origInst.computeBoundingSphere();
+    const clonedInst = origInst.clone(false);
+    assert.equal(clonedInst.count, 3);
+    assert.equal(clonedInst.instanceMatrix.array[12], 1);
+    assert.equal(clonedInst.instanceMatrix.array[16 + 12], 3);
+    assert.equal(clonedInst.instanceMatrix.array[32 + 12], 5);
+    assert.ok(clonedInst.instanceColor && Math.abs(clonedInst.instanceColor.array[4] - 0.4) < 1e-5);
+    assert.ok(clonedInst.boundingBox && !clonedInst.boundingBox.isEmpty());
+    // Box3.clampPoint & distanceToPoint (used by tokyo-platform visibility.ts tactile stud LOD!)
+    const box = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(2, 2, 2));
+    approx(box.distanceToPoint(new THREE.Vector3(1, 1, 1)), 0);
+    approx(box.distanceToPoint(new THREE.Vector3(5, 1, 1)), 3);
+    const clamped = box.clampPoint(new THREE.Vector3(-4, 1, 9), new THREE.Vector3());
+    approx(clamped.x, 0); approx(clamped.y, 1); approx(clamped.z, 2);
+
+    // 3. Orphan-free Scene.updateMatrixWorld: 20,000 orphaned temporary Object3Ds must NOT slow down a 40-node live Scene!
+    await THREE.loadXformWasm();
+    const orphanRoot = new THREE.Group();
+    for (let i = 0; i < 20000; i++) {
+      const tmp = new THREE.Mesh(studGeom, srcMat);
+      tmp.position.set(i * 0.01, 0, 0);
+      orphanRoot.add(tmp);
+    }
+    const liveScene = new THREE.Scene();
+    const movingGroup = new THREE.Group();
+    const movingChild = new THREE.Mesh(studGeom, srcMat);
+    movingChild.matrixAutoUpdate = false;
+    movingGroup.add(movingChild);
+    liveScene.add(movingGroup);
+    for (let i = 0; i < 40; i++) {
+      const s = new THREE.Mesh(studGeom, srcMat);
+      s.matrixAutoUpdate = false;
+      liveScene.add(s);
+    }
+    liveScene.updateMatrixWorld(true);
+    const t0 = performance.now();
+    for (let f = 0; f < 100; f++) {
+      movingGroup.position.set(-5.99, 0, f * 0.25);
+      liveScene.updateMatrixWorld();
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 30, `100 frames of 40-node Scene.updateMatrixWorld with 20k orphans took ${elapsedMs.toFixed(2)} ms (expected < 30 ms!)`);
+    approx(movingChild.matrixWorld.elements[12], -5.99, 1e-4);
+    approx(movingChild.matrixWorld.elements[14], 99 * 0.25, 1e-4);
+    orphanRoot.clear();
+
+    // 4. OrbitControls with default [0,0,0] camera & target emits zero coincident-eye warnings
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => { warns.push(a.join(' ')); };
+    try {
+      const zeroCam = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+      const ctrl = new OrbitControls(zeroCam);
+      ctrl.update();
+      ctrl.dispose();
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(warns.filter((w) => /same place/i.test(w)).length, 0, `Unexpected coincident eye/target warning: ${warns.join(' | ')}`);
+
+    // 5. WebGPURenderer info.render.drawCalls & triangles update on QuadMesh passes and reset()
+    const r = new WEBGPU.WebGPURenderer({ trackTimestamp: true });
+    r.info.autoReset = false;
+    r.info.reset();
+    const q = new WEBGPU.QuadMesh(new WEBGPU.NodeMaterial());
+    q.render(r);
+    q.render(r);
+    assert.equal(r.info.render.drawCalls, 2);
+    assert.equal(r.info.render.calls, 2);
+    assert.equal(r.info.render.triangles, 2);
+    r.info.reset();
+    assert.equal(r.info.render.drawCalls, 0);
+    r.dispose();
+
+    // 6. vite-plugin server.fs.allow includes sibling bridge & Gelatin4 dirs for dev-mode WASM loading
+    const vp = gelatinThreeBridgePlugin({ strictNoStockThree: true });
+    const cfg = vp.config({ root: 'C:/tmp/fake-app' });
+    assert.ok(Array.isArray(cfg.server?.fs?.allow) && cfg.server.fs.allow.length >= 3);
+    assert.ok(cfg.server.fs.allow.some((p) => p.replaceAll('\\', '/').endsWith('gelatin-three-bridge')));
+    assert.ok(cfg.server.fs.allow.some((p) => p.replaceAll('\\', '/').endsWith('Gelatin4')));
   });
 });
