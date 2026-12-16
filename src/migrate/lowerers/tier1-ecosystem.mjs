@@ -1,6 +1,10 @@
 // @gelatin/three-bridge/migrate — Tier-1 Common Three.js Ecosystem Addons Lowerer
 // Lowers:
-//  - `postprocessing` (pmndrs) EffectComposer / BloomEffect / SSAOEffect / N8AOPostPass / ToneMappingEffect / VignetteEffect / ChromaticAberrationEffect / DepthOfFieldEffect -> Gelatin native HDR compute post-FX options
+//  - `postprocessing` (pmndrs) / `n8ao` EffectComposer / BloomEffect / SSAOEffect / N8AOPostPass / N8AOEffect / GTAOEffect / DepthOfFieldEffect / VolumetricFogEffect / AutoExposureEffect / ToneMappingEffect / VignetteEffect / ChromaticAberrationEffect / OutlineEffect -> Gelatin native HDR post-FX + live Wave 3 GPU APIs (`setXeGTAO`, `setDoF`, `setFroxelFog`, `setAutoExposure`, `setStyle`)
+//  - `DecalGeometry` -> Gelatin projected OBB `scene.addDecal(...)` + `setDecals(...)`
+//  - `RectAreaLightUniformsLib` -> stripped (Gelatin builds Heitz 2016 LTC LUTs lazily inside `setAreaLights`)
+//  - `KTX2Loader` / standalone `.ktx2` textures -> native compressed GPU KTX2 passthrough (`0` uncompressed expansion) / `@gelatin/engine/gltf#transcodeKtx2Async`
+//  - `SkinnedMesh` / `InstancedSkinnedMesh` / `SkeletonUtils.clone` crowds -> crowd-instanced `scene.add(..., { skinIndex })` + `setPreSkin(true)`
 //  - `CanvasTexture` / `VideoTexture` -> native `{ source, width, height }` + `@gelatin/engine/compute#uploadTexture` / `viewer.setTexture` hooks
 //  - `Points` / `PointsMaterial`, `Sprite` / `SpriteMaterial`, `Line2` / `LineSegments2` / `LineGeometry` / `LineMaterial` / `Line` / `LineSegments` -> `@gelatin/engine/fx#createParticleSystem`, billboard `plane`, `viewer.drawLines`
 //  - `AudioListener` / `PositionalAudio` / `Audio` / `AudioLoader` -> `@gelatin/engine/fx#createSpatialAudio` (native Web Audio `AudioContext` + `PannerNode` synced to `viewer.getCamera()`)
@@ -17,21 +21,36 @@ import {
   lowerColorExpression,
   lowerVec3Expression,
   lowerMathSubExpr,
+  lowerEulerToQuatExpression,
   collectLocalThreeTypes,
   getDuckTypedParamsForFile,
 } from './tier1-scene-math.mjs';
-import { lowerGeometryExpression } from './tier1-geom-mat.mjs';
+import { lowerGeometryExpression, lowerMaterialExpression } from './tier1-geom-mat.mjs';
 import { createWorkItem, formatBlockingMarker } from '../ir/schema.mjs';
 
 const PMNDRS_EFFECT_CTORS = new Set([
   'BloomEffect',
+  'UnrealBloomPass',
   'SSAOEffect',
+  'SSAOPass',
   'N8AOPostPass',
   'N8AOEffect',
+  'GTAOPass',
+  'GTAOEffect',
   'ToneMappingEffect',
+  'OutputPass',
   'VignetteEffect',
   'ChromaticAberrationEffect',
   'DepthOfFieldEffect',
+  'BokehPass',
+  'VolumetricFogEffect',
+  'VolumetricFogPass',
+  'FroxelFogPass',
+  'GodRaysEffect',
+  'AutoExposureEffect',
+  'AutoExposurePass',
+  'OutlineEffect',
+  'OutlinePass',
 ]);
 
 const LINE_CTORS = new Set(['Line2', 'LineSegments2', 'Line', 'LineSegments']);
@@ -121,36 +140,96 @@ function getObjProp(ts, objNode, key, sf) {
 }
 
 function extractPostFxEffectOptions(ts, ctorName, newExpr, sf, targetCfg) {
+  targetCfg.wave3 ??= {};
   const arg0 = newExpr.arguments?.[0];
   const optObj = ctorName === 'SSAOEffect'
     ? (newExpr.arguments?.[2] ?? newExpr.arguments?.[1] ?? arg0)
-    : ctorName === 'DepthOfFieldEffect'
+    : ctorName === 'DepthOfFieldEffect' || ctorName === 'GodRaysEffect'
       ? (newExpr.arguments?.[1] ?? arg0)
-      : arg0;
+      : ctorName === 'BokehPass'
+        ? (newExpr.arguments?.[2] ?? arg0)
+        : arg0;
 
-  if (ctorName === 'BloomEffect') {
-    const intensity = getObjProp(ts, optObj, 'intensity', sf);
-    const threshold = getObjProp(ts, optObj, 'luminanceThreshold', sf);
+  if (ctorName === 'BloomEffect' || ctorName === 'UnrealBloomPass') {
+    const intensity = ctorName === 'UnrealBloomPass'
+      ? (newExpr.arguments?.[1] ?? getObjProp(ts, optObj, 'strength', sf))
+      : getObjProp(ts, optObj, 'intensity', sf);
+    const threshold = ctorName === 'UnrealBloomPass'
+      ? (newExpr.arguments?.[3] ?? getObjProp(ts, optObj, 'threshold', sf))
+      : getObjProp(ts, optObj, 'luminanceThreshold', sf);
     targetCfg.environment.bloomStrength = intensity ? intensity.getText(sf) : '0.35';
     if (threshold) targetCfg.environment.bloomThreshold = threshold.getText(sf);
-  } else if (ctorName === 'SSAOEffect' || ctorName === 'N8AOPostPass' || ctorName === 'N8AOEffect') {
+  } else if (ctorName === 'SSAOEffect' || ctorName === 'SSAOPass' || ctorName === 'N8AOPostPass' || ctorName === 'N8AOEffect' || ctorName === 'GTAOPass' || ctorName === 'GTAOEffect') {
     targetCfg.ssao = 'true';
-    const intensity = getObjProp(ts, optObj, 'intensity', sf);
+    const intensity = getObjProp(ts, optObj, 'intensity', sf) ?? getObjProp(ts, optObj, 'distanceFalloff', sf);
     const radius = getObjProp(ts, optObj, 'radius', sf) ?? getObjProp(ts, optObj, 'aoRadius', sf);
+    const halfRes = getObjProp(ts, optObj, 'halfRes', sf);
     if (intensity) targetCfg.environment.ssaoStrength = intensity.getText(sf);
     if (radius) targetCfg.environment.ssaoRadius = radius.getText(sf);
-  } else if (ctorName === 'ToneMappingEffect') {
+    const xParts = ['aoOnly: true'];
+    if (radius) xParts.push(`radius: ${radius.getText(sf)}`);
+    if (intensity) xParts.push(`intensity: ${intensity.getText(sf)}`);
+    if (halfRes) xParts.push(`halfRes: ${halfRes.getText(sf)}`);
+    targetCfg.wave3.xegtao = `{ ${xParts.join(', ')} }`;
+  } else if (ctorName === 'ToneMappingEffect' || ctorName === 'OutputPass') {
     targetCfg.toneMapping = `'agx'`;
+    const adaptive = getObjProp(ts, optObj, 'adaptive', sf);
+    if (adaptive && adaptive.getText(sf) !== 'false') {
+      const rate = getObjProp(ts, optObj, 'adaptationRate', sf);
+      const middleGrey = getObjProp(ts, optObj, 'middleGrey', sf);
+      const aeParts = ['enabled: true'];
+      if (rate) aeParts.push(`adaptSpeedUp: ${rate.getText(sf)}`);
+      if (middleGrey) aeParts.push(`keyValue: ${middleGrey.getText(sf)}`);
+      targetCfg.wave3.autoExposure = `{ ${aeParts.join(', ')} }`;
+    }
+  } else if (ctorName === 'AutoExposureEffect' || ctorName === 'AutoExposurePass') {
+    const rate = getObjProp(ts, optObj, 'adaptationRate', sf) ?? getObjProp(ts, optObj, 'adaptSpeedUp', sf);
+    const rateDown = getObjProp(ts, optObj, 'adaptSpeedDown', sf);
+    const keyValue = getObjProp(ts, optObj, 'keyValue', sf) ?? getObjProp(ts, optObj, 'middleGrey', sf);
+    const minExp = getObjProp(ts, optObj, 'minExposure', sf);
+    const maxExp = getObjProp(ts, optObj, 'maxExposure', sf);
+    const aeParts = ['enabled: true'];
+    if (rate) aeParts.push(`adaptSpeedUp: ${rate.getText(sf)}`);
+    if (rateDown) aeParts.push(`adaptSpeedDown: ${rateDown.getText(sf)}`);
+    if (keyValue) aeParts.push(`keyValue: ${keyValue.getText(sf)}`);
+    if (minExp) aeParts.push(`minExposure: ${minExp.getText(sf)}`);
+    if (maxExp) aeParts.push(`maxExposure: ${maxExp.getText(sf)}`);
+    targetCfg.wave3.autoExposure = `{ ${aeParts.join(', ')} }`;
+  } else if (ctorName === 'VolumetricFogEffect' || ctorName === 'VolumetricFogPass' || ctorName === 'FroxelFogPass' || ctorName === 'GodRaysEffect') {
+    const density = getObjProp(ts, optObj, 'density', sf);
+    const falloff = getObjProp(ts, optObj, 'heightFalloff', sf);
+    const aniso = getObjProp(ts, optObj, 'anisotropy', sf) ?? getObjProp(ts, optObj, 'scattering', sf);
+    const maxDist = getObjProp(ts, optObj, 'maxDistance', sf) ?? getObjProp(ts, optObj, 'far', sf);
+    const fParts = [];
+    fParts.push(`density: ${density ? density.getText(sf) : '0.015'}`);
+    if (falloff) fParts.push(`heightFalloff: ${falloff.getText(sf)}`);
+    if (aniso) fParts.push(`anisotropy: ${aniso.getText(sf)}`);
+    if (maxDist) fParts.push(`maxDistance: ${maxDist.getText(sf)}`);
+    targetCfg.wave3.froxelFog = `{ ${fParts.join(', ')} }`;
+  } else if (ctorName === 'OutlineEffect' || ctorName === 'OutlinePass') {
+    const width = getObjProp(ts, optObj, 'edgeStrength', sf) ?? getObjProp(ts, optObj, 'outlineWidth', sf);
+    const col = getObjProp(ts, optObj, 'visibleEdgeColor', sf) ?? getObjProp(ts, optObj, 'outlineColor', sf);
+    const sParts = [`mode: 'toon'`, 'outlineEnabled: true'];
+    if (width) sParts.push(`outlineWidth: ${width.getText(sf)}`);
+    if (col) sParts.push(`outlineColor: ${col.getText(sf)}`);
+    targetCfg.wave3.style = `{ ${sParts.join(', ')} }`;
   } else if (ctorName === 'VignetteEffect') {
     const darkness = getObjProp(ts, optObj, 'darkness', sf);
     targetCfg.environment.vignette = darkness ? darkness.getText(sf) : '0.35';
   } else if (ctorName === 'ChromaticAberrationEffect') {
     const offset = getObjProp(ts, optObj, 'offset', sf);
     targetCfg.postFx.chromaticAberration = offset ? offset.getText(sf) : '0.002';
-  } else if (ctorName === 'DepthOfFieldEffect') {
-    const focus = getObjProp(ts, optObj, 'focusDistance', sf);
+  } else if (ctorName === 'DepthOfFieldEffect' || ctorName === 'BokehPass') {
+    const focus = getObjProp(ts, optObj, 'focusDistance', sf) ?? getObjProp(ts, optObj, 'focus', sf);
     const bokeh = getObjProp(ts, optObj, 'bokehScale', sf);
+    const aperture = getObjProp(ts, optObj, 'aperture', sf);
+    const focalLen = getObjProp(ts, optObj, 'focalLength', sf) ?? getObjProp(ts, optObj, 'focalLengthMm', sf);
     targetCfg.postFx.depthOfField = `{ focusDistance: ${focus ? focus.getText(sf) : '10'}, bokehScale: ${bokeh ? bokeh.getText(sf) : '2'} }`;
+    const dParts = ['enabled: true', `focusDistance: ${focus ? focus.getText(sf) : '10'}`];
+    if (aperture) dParts.push(`aperture: ${aperture.getText(sf)}`);
+    if (focalLen) dParts.push(`focalLengthMm: ${focalLen.getText(sf)}`);
+    if (bokeh) dParts.push(`maxCocPx: (${bokeh.getText(sf)}) * 4`);
+    targetCfg.wave3.dof = `{ ${dParts.join(', ')} }`;
   }
 }
 
@@ -162,7 +241,21 @@ function formatPostFxConfigObj(cfg) {
   if (envEntries.length > 0) top.push(`environment: { ${envEntries.join(', ')} }`);
   const extraEntries = Object.entries(cfg.postFx).map(([k, v]) => `${k}: ${v}`);
   if (extraEntries.length > 0) top.push(`postFx: { ${extraEntries.join(', ')} }`);
+  const w3 = cfg.wave3 ?? {};
+  for (const key of ['xegtao', 'dof', 'froxelFog', 'autoExposure', 'style']) {
+    if (w3[key]) top.push(`${key}: ${w3[key]}`);
+  }
   return `{ ${top.join(', ')} }`;
+}
+
+function buildApplyToViewerMethod(wave3 = {}) {
+  const calls = [`if (this.environment && v?.setEnvironment) v.setEnvironment(this.environment);`];
+  if (wave3.xegtao) calls.push(`if (this.xegtao && v?.renderer?.setXeGTAO) v.renderer.setXeGTAO(this.xegtao);`);
+  if (wave3.dof) calls.push(`if (this.dof && v?.renderer?.setDoF) v.renderer.setDoF(this.dof);`);
+  if (wave3.froxelFog) calls.push(`if (this.froxelFog && v?.renderer?.setFroxelFog) v.renderer.setFroxelFog(this.froxelFog);`);
+  if (wave3.autoExposure) calls.push(`if (this.autoExposure && v?.renderer?.setAutoExposure) v.renderer.setAutoExposure(this.autoExposure);`);
+  if (wave3.style) calls.push(`if (this.style && v?.renderer?.setStyle) v.renderer.setStyle(this.style);`);
+  return `applyToViewer(v) { ${calls.join(' ')} }`;
 }
 
 /**
@@ -183,6 +276,9 @@ export function lowerEcosystem(ctx) {
     audioLowered: 0,
     overlayTextLowered: 0,
     physicsLowered: 0,
+    decalsLowered: 0,
+    ktx2Lowered: 0,
+    skinnedCrowdsLowered: 0,
     webxrWorkItems: 0,
   };
 
@@ -191,12 +287,29 @@ export function lowerEcosystem(ctx) {
   if (eco.hasTroika) ctx.extraRemoveModules.push(/^troika-three-text(?:\/|$)/);
   if (eco.hasCannon) ctx.extraRemoveModules.push(/^cannon-es(?:\/|$)/);
 
+  const ensureWave3Ctx = () => {
+    if (!ctx.ecosystemPostFx) {
+      ctx.ecosystemPostFx = { ssao: null, toneMapping: null, environment: {}, postFx: {}, wave3: {} };
+    }
+    ctx.ecosystemPostFx.wave3 ??= {};
+    return ctx.ecosystemPostFx.wave3;
+  };
+
   // Pre-scan state maps
   const pmndrsComposers = new Map(); // varName -> { newNode, cfg, removeStmts }
   const pmndrsEffects = new Map();   // varName -> { ctor, newNode, varStmt }
   const pmndrsPasses = new Map();    // varName -> { ctor, newNode, varStmt, effectArgs }
   const canvasTexVars = new Set();
   const videoTexVars = new Set();
+  const ktx2LoaderVars = new Set();
+  const texLoaderVars = new Set();
+  const decalGeomVars = new Map();       // varName -> { newNode, descExpr }
+  const decalMeshVars = new Map();       // varName -> { newNode, geomExpr, matExpr }
+  const skinnedMeshVars = new Map();     // varName -> { newNode, skeletonExpr, bindStmt }
+  let skinnedMeshCount = 0;
+  let hasSkinnedLoopOrCrowd = false;
+  let hasRectAreaLight = false;
+  let hasDecalProjector = false;
   const lineGeomBuilders = new Map(); // varName -> { newNode, positionsExpr, removeStmts }
   const lineVars = new Set();
   const pointsVars = new Set();
@@ -209,20 +322,116 @@ export function lowerEcosystem(ctx) {
   const cannonWorldVars = new Map();     // varName -> { newNode, gravityExpr, removeStmts }
   const removeStmtSet = new Set();
 
+  const isInsideLoop = (n) => {
+    let cur = n?.parent;
+    while (cur) {
+      if (ts.isForStatement(cur) || ts.isForOfStatement(cur) || ts.isForInStatement(cur) || ts.isWhileStatement(cur) || ts.isDoStatement(cur)) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  const lowerDecalGeomNode = (newExpr) => {
+    const dArgs = newExpr.arguments ?? [];
+    const posExpr = dArgs[1] ? lowerVec3Expression(dArgs[1], ctx, bindings, localTypes, duckTypedParams) : '[0, 0, 0]';
+    let rotKey = 'rot';
+    let rotExpr = '[0, 0, 0]';
+    if (dArgs[2]) {
+      const rNode = dArgs[2];
+      if (ts.isNewExpression(rNode) && resolveThreeCtorName(rNode.expression, ts, checker, bindings) === 'Euler') {
+        const ra = rNode.arguments ?? [];
+        const rx = ra[0] ? lowerMathSubExpr(ra[0], ctx, bindings, localTypes, duckTypedParams) : '0';
+        const ry = ra[1] ? lowerMathSubExpr(ra[1], ctx, bindings, localTypes, duckTypedParams) : '0';
+        const rz = ra[2] ? lowerMathSubExpr(ra[2], ctx, bindings, localTypes, duckTypedParams) : '0';
+        const ord = ra[3] && ts.isStringLiteral(ra[3]) ? ra[3].text : 'XYZ';
+        const active = [rx, ry, rz].filter((v) => v.trim() !== '0');
+        if (active.length > 1) {
+          rotKey = 'quat';
+          rotExpr = lowerEulerToQuatExpression(rx, ry, rz, ord, ctx);
+        } else {
+          rotExpr = `[${rx}, ${ry}, ${rz}]`;
+        }
+      } else {
+        rotExpr = lowerVec3Expression(rNode, ctx, bindings, localTypes, duckTypedParams);
+      }
+    }
+    let halfExtentsExpr = '[0.5, 0.5, 0.5]';
+    if (dArgs[3]) {
+      const szExpr = lowerVec3Expression(dArgs[3], ctx, bindings, localTypes, duckTypedParams);
+      halfExtentsExpr = `((_s) => [_s[0] * 0.5, _s[1] * 0.5, _s[2] * 0.5])(${szExpr})`;
+    }
+    return `{ pos: ${posExpr}, ${rotKey}: ${rotExpr}, halfExtents: ${halfExtentsExpr} }`;
+  };
+
+  const KTX2_CHAIN_METHODS = new Set(['setTranscoderPath', 'detectSupport', 'detectSupportAsync', 'setWorkerLimit']);
+  const isChainedKtx2Ctor = (expr) => {
+    let cur = expr;
+    while (cur && ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression) && KTX2_CHAIN_METHODS.has(cur.expression.name.text)) {
+      cur = cur.expression.expression;
+    }
+    return cur && ts.isNewExpression(cur) && resolveThreeCtorName(cur.expression, ts, checker, bindings) === 'KTX2Loader';
+  };
+  const resolvePostFxCtor = (expr) => {
+    const fromPkg = eco.hasPostprocessing ? resolvePkgCtor(expr, ts, eco.postprocessing) : null;
+    if (fromPkg) return fromPkg;
+    const fromThree = resolveThreeCtorName(expr, ts, checker, bindings);
+    if (fromThree === 'EffectComposer' || fromThree === 'RenderPass' || fromThree === 'EffectPass' || (fromThree && PMNDRS_EFFECT_CTORS.has(fromThree))) {
+      return fromThree;
+    }
+    return null;
+  };
+  const chainedKtx2Exprs = new Set();
+
   const preScan = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isCallExpression(node.initializer) && isChainedKtx2Ctor(node.initializer)) {
+      ktx2LoaderVars.add(node.name.text);
+      chainedKtx2Exprs.add(node.initializer);
+    }
+    if (ts.isNewExpression(node)) {
+      const nc = resolveThreeCtorName(node.expression, ts, checker, bindings);
+      if (nc === 'RectAreaLight') hasRectAreaLight = true;
+      if (nc === 'DecalGeometry') hasDecalProjector = true;
+      if (nc === 'SkinnedMesh') {
+        skinnedMeshCount++;
+        if (isInsideLoop(node) || skinnedMeshCount >= 2) hasSkinnedLoopOrCrowd = true;
+      }
+      if (nc === 'InstancedSkinnedMesh') {
+        skinnedMeshCount += 2;
+        hasSkinnedLoopOrCrowd = true;
+      }
+    }
+
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const recv = node.expression.expression;
+      const method = node.expression.name.text;
+      // `SkeletonUtils.clone(...)` signals skinned character crowd instancing!
+      if (method === 'clone' && ts.isIdentifier(recv) && (recv.text === 'SkeletonUtils' || bindings.named.get(recv.text)?.importedName === 'SkeletonUtils')) {
+        hasSkinnedLoopOrCrowd = true;
+      }
+      // `RectAreaLightUniformsLib.init()` -> boilerplate stripped (Gelatin builds LTC LUTs lazily inside setAreaLights)
+      if (
+        method === 'init' &&
+        ts.isIdentifier(recv) &&
+        (recv.text === 'RectAreaLightUniformsLib' || bindings.named.get(recv.text)?.importedName === 'RectAreaLightUniformsLib') &&
+        ts.isExpressionStatement(node.parent)
+      ) {
+        removeStmtSet.add(node.parent);
+      }
+    }
+
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isNewExpression(node.initializer)) {
       const vName = node.name.text;
       const newExpr = node.initializer;
       const varStmt = ts.isVariableStatement(node.parent?.parent) ? node.parent.parent : null;
       const threeCtor = resolveThreeCtorName(newExpr.expression, ts, checker, bindings);
-      const pmndrsCtor = eco.hasPostprocessing ? resolvePkgCtor(newExpr.expression, ts, eco.postprocessing) : null;
+      const pmndrsCtor = resolvePostFxCtor(newExpr.expression);
       const troikaCtor = eco.hasTroika ? resolvePkgCtor(newExpr.expression, ts, eco.troika) : null;
       const cannonCtor = eco.hasCannon ? resolvePkgCtor(newExpr.expression, ts, eco.cannon.named, eco.cannon.namespaces) : null;
 
       if (pmndrsCtor === 'EffectComposer') {
         pmndrsComposers.set(vName, {
           newNode: newExpr,
-          cfg: { ssao: null, toneMapping: null, environment: {}, postFx: {} },
+          cfg: { ssao: null, toneMapping: null, environment: {}, postFx: {}, wave3: {} },
           removeStmts: [],
         });
       } else if (pmndrsCtor && PMNDRS_EFFECT_CTORS.has(pmndrsCtor)) {
@@ -233,6 +442,24 @@ export function lowerEcosystem(ctx) {
         canvasTexVars.add(vName);
       } else if (threeCtor === 'VideoTexture') {
         videoTexVars.add(vName);
+      } else if (threeCtor === 'KTX2Loader') {
+        ktx2LoaderVars.add(vName);
+      } else if (threeCtor === 'TextureLoader') {
+        texLoaderVars.add(vName);
+      } else if (threeCtor === 'DecalGeometry') {
+        decalGeomVars.set(vName, { newNode: newExpr, descExpr: lowerDecalGeomNode(newExpr) });
+      } else if (threeCtor === 'Mesh') {
+        const mArgs = newExpr.arguments ?? [];
+        const gArg = mArgs[0];
+        const isDecalMesh =
+          (gArg && ts.isIdentifier(gArg) && decalGeomVars.has(gArg.text)) ||
+          (gArg && ts.isNewExpression(gArg) && resolveThreeCtorName(gArg.expression, ts, checker, bindings) === 'DecalGeometry');
+        if (isDecalMesh) {
+          hasDecalProjector = true;
+          decalMeshVars.set(vName, { newNode: newExpr, geomNode: gArg, matNode: mArgs[1] ?? null });
+        }
+      } else if (threeCtor === 'SkinnedMesh' || threeCtor === 'InstancedSkinnedMesh') {
+        skinnedMeshVars.set(vName, { ctor: threeCtor, newNode: newExpr, skeletonExpr: null, removeStmts: [] });
       } else if (threeCtor && LINE_GEOM_CTORS.has(threeCtor)) {
         lineGeomBuilders.set(vName, { newNode: newExpr, positionsExpr: null, removeStmts: [] });
       } else if (threeCtor && LINE_CTORS.has(threeCtor)) {
@@ -299,7 +526,7 @@ export function lowerEcosystem(ctx) {
           const passArg = args[0];
           const processEffectArg = (efArg) => {
             if (ts.isNewExpression(efArg)) {
-              const ec = resolvePkgCtor(efArg.expression, ts, eco.postprocessing);
+              const ec = resolvePostFxCtor(efArg.expression);
               if (ec && PMNDRS_EFFECT_CTORS.has(ec)) extractPostFxEffectOptions(ts, ec, efArg, sourceFile, comp.cfg);
             } else if (ts.isIdentifier(efArg) && pmndrsEffects.has(efArg.text)) {
               const eInfo = pmndrsEffects.get(efArg.text);
@@ -309,7 +536,7 @@ export function lowerEcosystem(ctx) {
           };
           const processPassNode = (pNode) => {
             if (ts.isNewExpression(pNode)) {
-              const pc = resolvePkgCtor(pNode.expression, ts, eco.postprocessing);
+              const pc = resolvePostFxCtor(pNode.expression);
               if (pc === 'EffectPass') {
                 for (let i = 1; i < (pNode.arguments?.length ?? 0); i++) processEffectArg(pNode.arguments[i]);
               } else if (pc && PMNDRS_EFFECT_CTORS.has(pc)) {
@@ -330,6 +557,22 @@ export function lowerEcosystem(ctx) {
         } else if (method === 'setSize' || method === 'dispose') {
           comp.removeStmts.push(node);
         }
+      }
+
+      // `ktx2.setTranscoderPath(...)` / `ktx2.detectSupport(...)` / `ktx2.setWorkerLimit(...)` / `ktx2.dispose()` boilerplate
+      if (
+        ts.isIdentifier(recv) &&
+        ktx2LoaderVars.has(recv.text) &&
+        (method === 'setTranscoderPath' || method === 'detectSupport' || method === 'detectSupportAsync' || method === 'setWorkerLimit' || method === 'dispose')
+      ) {
+        removeStmtSet.add(node);
+      }
+
+      // `skinnedMesh.bind(skeleton)` -> capture skeleton expression for `scene.addSkin(skeleton)`
+      if (ts.isIdentifier(recv) && skinnedMeshVars.has(recv.text) && method === 'bind' && args[0]) {
+        const sm = skinnedMeshVars.get(recv.text);
+        sm.skeletonExpr = args[0].getText(sourceFile);
+        sm.removeStmts.push(node);
       }
 
       // `lineGeom.setPositions(pts)`
@@ -428,11 +671,17 @@ export function lowerEcosystem(ctx) {
   preScan(sourceFile);
 
   for (const c of pmndrsComposers.values()) for (const s of c.removeStmts) removeStmtSet.add(s);
+  for (const sm of skinnedMeshVars.values()) for (const s of sm.removeStmts) removeStmtSet.add(s);
   for (const l of lineGeomBuilders.values()) for (const s of l.removeStmts) removeStmtSet.add(s);
   for (const a of positionalAudioVars.values()) for (const s of a.removeStmts) removeStmtSet.add(s);
   for (const co of cssObjVars.values()) for (const s of co.removeStmts) removeStmtSet.add(s);
   for (const tv of troikaVars.values()) for (const s of tv.removeStmts) removeStmtSet.add(s);
   for (const cw of cannonWorldVars.values()) for (const s of cw.removeStmts) removeStmtSet.add(s);
+
+  // Propagate file-level Wave 3 hints to `tier1-scene-math.mjs` (`mountViewer` wiring)
+  if (hasRectAreaLight) ensureWave3Ctx().hasAreaLights = true;
+  if (hasDecalProjector) ensureWave3Ctx().hasDecals = true;
+  if (hasSkinnedLoopOrCrowd) ensureWave3Ctx().preSkin = true;
 
   const relFile = ctx.relFile ?? sourceFile.fileName.replaceAll('\\', '/');
   const emitWebXrWorkItem = (node, constructDesc) => {
@@ -593,11 +842,106 @@ export function lowerEcosystem(ctx) {
         }
       }
 
-      // `scene.add(spriteVar)` / `scene.add(pointsVar)` / `scene.add(lineVar)`
+      // Chained `new KTX2Loader().setTranscoderPath(...).detectSupport(renderer)` -> native URL passthrough!
+      if (chainedKtx2Exprs.has(node)) {
+        const rep = `{ loadAsync: (url) => Promise.resolve(url), load: (url, onLoad) => { onLoad?.(url); return url; } }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:KTX2LoaderChain->nativeCompressedUrl')) {
+          stats.ktx2Lowered++;
+          return;
+        }
+      }
+
+      // Inline `scene.add(new THREE.Mesh(new DecalGeometry(...), mat))` -> `scene.addDecal(...)`
+      if (method === 'add' && args.length === 1 && ts.isNewExpression(args[0]) && resolveThreeCtorName(args[0].expression, ts, checker, bindings) === 'Mesh') {
+        const mArgs = args[0].arguments ?? [];
+        const gArg = mArgs[0];
+        const isInlineDecal =
+          (gArg && ts.isIdentifier(gArg) && decalGeomVars.has(gArg.text)) ||
+          (gArg && ts.isNewExpression(gArg) && resolveThreeCtorName(gArg.expression, ts, checker, bindings) === 'DecalGeometry');
+        if (isInlineDecal) {
+          const geomDesc = ts.isNewExpression(gArg) ? lowerDecalGeomNode(gArg) : gArg.getText(sourceFile);
+          const matDesc = mArgs[1] ? (lowerMaterialExpression(mArgs[1], ctx, bindings, localTypes) ?? mArgs[1].getText(sourceFile)) : '{}';
+          const recvText = recv.getText(sourceFile);
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `${recvText}.addDecal({ ...(${geomDesc}), ...(${matDesc}) })`, 'ecosystem:scene.add(inlineDecal)->addDecal')) {
+            stats.decalsLowered++;
+            return;
+          }
+        }
+      }
+
+      // `ktx2Loader.loadAsync(url)` / `ktx2Loader.load(url, onLoad?)` / `ktx2Loader.transcode(bytes, info)`
+      // Native standalone `.ktx2` compressed GPU upload (0 uncompressed RGBA8 CPU expansion!)
+      if (ts.isIdentifier(recv) && ktx2LoaderVars.has(recv.text)) {
+        if (method === 'loadAsync' && args[0]) {
+          const urlExpr = args[0].getText(sourceFile);
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `Promise.resolve(${urlExpr})`, 'ecosystem:KTX2Loader.loadAsync->nativeKtx2Url')) {
+            stats.ktx2Lowered++;
+            return;
+          }
+        } else if (method === 'load' && args[0]) {
+          const urlExpr = args[0].getText(sourceFile);
+          const rep = args[1] ? `((_u) => { (${args[1].getText(sourceFile)})(_u); return _u; })(${urlExpr})` : urlExpr;
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:KTX2Loader.load->nativeKtx2Url')) {
+            stats.ktx2Lowered++;
+            return;
+          }
+        } else if (method === 'transcode' && args[0]) {
+          addImport(ctx, '@gelatin/engine/gltf', 'transcodeKtx2Async');
+          const rep = args[1]
+            ? `transcodeKtx2Async(${args[0].getText(sourceFile)}, ${args[1].getText(sourceFile)})`
+            : `transcodeKtx2Async(${args[0].getText(sourceFile)})`;
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:KTX2Loader.transcode->transcodeKtx2Async')) {
+            stats.ktx2Lowered++;
+            return;
+          }
+        }
+      }
+
+      // `texLoader.load('...ktx2')` / `texLoader.loadAsync('...ktx2')` -> native standalone compressed `.ktx2` URL passthrough!
+      if (ts.isIdentifier(recv) && texLoaderVars.has(recv.text) && (method === 'load' || method === 'loadAsync') && args[0]) {
+        const urlExpr = args[0].getText(sourceFile);
+        const rep = method === 'loadAsync'
+          ? `Promise.resolve(${urlExpr})`
+          : (args[1] ? `((_u) => { (${args[1].getText(sourceFile)})(_u); return _u; })(${urlExpr})` : urlExpr);
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `ecosystem:TextureLoader.${method}->nativeUrl`)) {
+          stats.ktx2Lowered++;
+          return;
+        }
+      }
+
+      // `SkeletonUtils.clone(src)` -> native crowd-instanced shallow scene/mesh clone preserving shared `skinIndex`
+      if (
+        method === 'clone' &&
+        args[0] &&
+        ts.isIdentifier(recv) &&
+        (recv.text === 'SkeletonUtils' || bindings.named.get(recv.text)?.importedName === 'SkeletonUtils')
+      ) {
+        const srcExpr = args[0].getText(sourceFile);
+        const rep = `((_s) => (_s?.scene ? { ..._s, scene: { ..._s.scene, objects: _s.scene.objects.map((_o) => ({ ..._o })) } } : { ..._s }))(${srcExpr})`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:SkeletonUtils.clone->crowdClone')) {
+          stats.skinnedCrowdsLowered++;
+          return;
+        }
+      }
+
+      // `scene.add(spriteVar)` / `scene.add(decalVar)` / `scene.add(skinnedVar)` / `scene.add(troikaVar)`
       if (method === 'add' && args.length === 1 && ts.isIdentifier(args[0])) {
         const argName = args[0].text;
         const recvText = recv.getText(sourceFile);
-        if (spriteVars.has(argName)) {
+        if (decalMeshVars.has(argName)) {
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `${recvText}.addDecal(${argName})`, 'ecosystem:scene.add(Decal)->addDecal')) {
+            stats.decalsLowered++;
+            return;
+          }
+        } else if (skinnedMeshVars.has(argName)) {
+          const sm = skinnedMeshVars.get(argName);
+          const skinArg = sm.skeletonExpr ? `skinIndex: ${recvText}.addSkin(${sm.skeletonExpr})` : `skinIndex: ${argName}.skinIndex ?? 0`;
+          const rep = `${recvText}.add('${argName}', ${argName}.mesh, ${argName}.material, { ${skinArg} })`;
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:scene.add(SkinnedMesh)->skinnedAdd')) {
+            stats.skinnedCrowdsLowered++;
+            return;
+          }
+        } else if (spriteVars.has(argName)) {
           if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `${recvText}.add('${argName}', ${argName}.mesh, ${argName}.material)`, 'ecosystem:scene.add(Sprite)')) {
             stats.primitivesLowered++;
             return;
@@ -630,7 +974,7 @@ export function lowerEcosystem(ctx) {
     // C. Constructors (`new ...(...)`)
     if (ts.isNewExpression(node)) {
       const threeCtor = resolveThreeCtorName(node.expression, ts, checker, bindings);
-      const pmndrsCtor = eco.hasPostprocessing ? resolvePkgCtor(node.expression, ts, eco.postprocessing) : null;
+      const pmndrsCtor = resolvePostFxCtor(node.expression);
       const troikaCtor = eco.hasTroika ? resolvePkgCtor(node.expression, ts, eco.troika) : null;
       const cannonCtor = eco.hasCannon ? resolvePkgCtor(node.expression, ts, eco.cannon.named, eco.cannon.namespaces) : null;
       const args = node.arguments ?? [];
@@ -640,25 +984,92 @@ export function lowerEcosystem(ctx) {
         let comp = null;
         for (const c of pmndrsComposers.values()) if (c.newNode === node) comp = c;
         if (comp) {
+          const prevW3 = ctx.ecosystemPostFx?.wave3 ?? {};
           ctx.ecosystemPostFx = {
             ssao: comp.cfg.ssao,
             toneMapping: comp.cfg.toneMapping,
             environment: { ...comp.cfg.environment },
             postFx: { ...comp.cfg.postFx },
+            wave3: { ...prevW3, ...(comp.cfg.wave3 ?? {}) },
           };
         }
         const cfgObj = comp ? formatPostFxConfigObj(comp.cfg) : `{ toneMapping: 'agx', environment: {} }`;
-        const rep = `Object.assign(${cfgObj}, { applyToViewer(v) { if (this.environment && v?.setEnvironment) v.setEnvironment(this.environment); } })`;
+        const applyFn = buildApplyToViewerMethod(comp?.cfg?.wave3 ?? {});
+        const rep = `Object.assign(${cfgObj}, { ${applyFn} })`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:pmndrs-EffectComposer->nativePostFx')) {
           stats.postprocessingLowered++;
           return;
         }
       }
       if (pmndrsCtor && PMNDRS_EFFECT_CTORS.has(pmndrsCtor)) {
-        const tmp = { ssao: null, toneMapping: null, environment: {}, postFx: {} };
+        const tmp = { ssao: null, toneMapping: null, environment: {}, postFx: {}, wave3: {} };
         extractPostFxEffectOptions(ts, pmndrsCtor, node, sourceFile, tmp);
+        if (Object.keys(tmp.wave3).length > 0) {
+          Object.assign(ensureWave3Ctx(), tmp.wave3);
+        }
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), formatPostFxConfigObj(tmp), `ecosystem:${pmndrsCtor}->nativePostFx`)) {
           stats.postprocessingLowered++;
+          return;
+        }
+      }
+
+      // 1b. `KTX2Loader` / `TextureLoader` -> native compressed GPU `.ktx2` / URL passthrough (`0` uncompressed CPU expansion)
+      if (threeCtor === 'KTX2Loader') {
+        const rep = `{ loadAsync: (url) => Promise.resolve(url), load: (url, onLoad) => { onLoad?.(url); return url; } }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:KTX2Loader->nativeCompressedUrl')) {
+          stats.ktx2Lowered++;
+          return;
+        }
+      }
+      if (threeCtor === 'TextureLoader') {
+        const rep = `{ loadAsync: (url) => Promise.resolve(url), load: (url, onLoad) => { onLoad?.(url); return url; } }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:TextureLoader->nativeUrl')) {
+          stats.ktx2Lowered++;
+          return;
+        }
+      }
+
+      // 1c. `DecalGeometry` & Decal `Mesh` -> native clustered GPU OBB `DecalDesc` (`scene.addDecal` / `setDecals`)
+      if (threeCtor === 'DecalGeometry') {
+        let dg = null;
+        for (const entry of decalGeomVars.values()) if (entry.newNode === node) dg = entry;
+        const rep = dg ? dg.descExpr : lowerDecalGeomNode(node);
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:DecalGeometry->DecalDesc')) {
+          stats.decalsLowered++;
+          return;
+        }
+      }
+      if (threeCtor === 'Mesh') {
+        let dm = null;
+        let dmName = null;
+        for (const [k, entry] of decalMeshVars.entries()) {
+          if (entry.newNode === node) { dm = entry; dmName = k; break; }
+        }
+        if (dm) {
+          const geomDesc = dm.geomNode && ts.isNewExpression(dm.geomNode)
+            ? lowerDecalGeomNode(dm.geomNode)
+            : (dm.geomNode ? dm.geomNode.getText(sourceFile) : '{ pos: [0, 0, 0], rot: [0, 0, 0], halfExtents: [0.5, 0.5, 0.5] }');
+          const matDesc = dm.matNode
+            ? (lowerMaterialExpression(dm.matNode, ctx, bindings, localTypes) ?? dm.matNode.getText(sourceFile))
+            : '{}';
+          const rep = `{ id: ${JSON.stringify(dmName ?? 'decal')}, ...(${geomDesc}), ...(${matDesc}) }`;
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:DecalMesh->DecalDesc')) {
+            stats.decalsLowered++;
+            return;
+          }
+        }
+      }
+
+      // 1d. `SkinnedMesh` / `InstancedSkinnedMesh` -> crowd-instanced skinning + `setPreSkin(true)`
+      if (threeCtor === 'SkinnedMesh' || threeCtor === 'InstancedSkinnedMesh') {
+        const gText = lowerInlineGeomArg(args[0], 'null');
+        const mText = args[1]
+          ? (lowerMaterialExpression(args[1], ctx, bindings, localTypes) ?? args[1].getText(sourceFile))
+          : '{}';
+        const countPart = threeCtor === 'InstancedSkinnedMesh' && args[2] ? `, count: ${args[2].getText(sourceFile)}` : '';
+        const rep = `{ mesh: ${gText}, material: ${mText}, skinIndex: 0${countPart} }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `ecosystem:${threeCtor}->skinnedEntry`)) {
+          stats.skinnedCrowdsLowered++;
           return;
         }
       }

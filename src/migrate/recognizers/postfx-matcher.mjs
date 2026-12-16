@@ -10,18 +10,28 @@ const STANDARD_COMPOSER_PASS_MAP = new Map([
   ['EffectPass', { stage: 'postfx', option: 'mountViewer native HDR post-FX' }],
   ['UnrealBloomPass', { stage: 'bloom', option: 'environment.bloomStrength' }],
   ['BloomEffect', { stage: 'bloom', option: 'environment.bloomStrength' }],
-  ['SSAOPass', { stage: 'ssao', option: 'ssao: true' }],
-  ['SSAOEffect', { stage: 'ssao', option: 'ssao: true' }],
-  ['GTAOPass', { stage: 'ssao', option: 'ssao: true' }],
-  ['N8AOPostPass', { stage: 'ssao', option: 'ssao: true' }],
-  ['N8AOEffect', { stage: 'ssao', option: 'ssao: true' }],
+  ['SSAOPass', { stage: 'ssao', option: 'viewer.renderer.setXeGTAO(...)' }],
+  ['SSAOEffect', { stage: 'ssao', option: 'viewer.renderer.setXeGTAO(...)' }],
+  ['GTAOPass', { stage: 'ssao', option: 'viewer.renderer.setXeGTAO(...)' }],
+  ['GTAOEffect', { stage: 'ssao', option: 'viewer.renderer.setXeGTAO(...)' }],
+  ['N8AOPostPass', { stage: 'ssao', option: 'viewer.renderer.setXeGTAO(...)' }],
+  ['N8AOEffect', { stage: 'ssao', option: 'viewer.renderer.setXeGTAO(...)' }],
   ['SSRPass', { stage: 'ssr', option: 'ssr: true' }],
   ['TAARenderPass', { stage: 'taa', option: 'taa: true' }],
   ['OutputPass', { stage: 'tonemap', option: "environment.toneMapping: 'agx'" }],
   ['ToneMappingEffect', { stage: 'tonemap', option: "environment.toneMapping: 'agx'" }],
   ['VignetteEffect', { stage: 'vignette', option: 'environment.vignette' }],
   ['ChromaticAberrationEffect', { stage: 'lens', option: 'postFx.chromaticAberration' }],
-  ['DepthOfFieldEffect', { stage: 'dof', option: 'postFx.depthOfField' }],
+  ['DepthOfFieldEffect', { stage: 'dof', option: 'viewer.renderer.setDoF(...)' }],
+  ['BokehPass', { stage: 'dof', option: 'viewer.renderer.setDoF(...)' }],
+  ['VolumetricFogEffect', { stage: 'froxelFog', option: 'viewer.renderer.setFroxelFog(...)' }],
+  ['VolumetricFogPass', { stage: 'froxelFog', option: 'viewer.renderer.setFroxelFog(...)' }],
+  ['FroxelFogPass', { stage: 'froxelFog', option: 'viewer.renderer.setFroxelFog(...)' }],
+  ['GodRaysEffect', { stage: 'froxelFog', option: 'viewer.renderer.setFroxelFog(...)' }],
+  ['AutoExposureEffect', { stage: 'autoExposure', option: 'viewer.renderer.setAutoExposure(...)' }],
+  ['AutoExposurePass', { stage: 'autoExposure', option: 'viewer.renderer.setAutoExposure(...)' }],
+  ['OutlineEffect', { stage: 'style', option: 'viewer.renderer.setStyle(...)' }],
+  ['OutlinePass', { stage: 'style', option: 'viewer.renderer.setStyle(...)' }],
   ['SMAAPass', { stage: 'aa', option: 'taa: true' }],
 ]);
 
@@ -166,10 +176,10 @@ export function matchPostFxPasses(passDag, programCtx) {
 
     const collapsed = [];
     if (hasResolveZ) collapsed.push('resolveZ -> native DEPTH_RESOLVE_WGSL (PassContext.resolvedDepthView)');
-    if (hasAo) collapsed.push('aoPass -> native SSAO (ssao: true)');
-    if (hasTaa) collapsed.push('taaPass -> native fused fs_taa_composite (taa: true)');
+    if (hasAo) collapsed.push('aoPass -> native XeGTAO (ssao: true / viewer.renderer.setXeGTAO)');
+    if (hasTaa) collapsed.push('taaPass -> native fused fs_taa_composite (taa: true / viewer.renderer.setTAAU)');
     if (hasBloom) collapsed.push(`${bloomLevels}-level bloom pyramid -> native 2-dispatch cs_bloom_down/up`);
-    if (hasAutoExposure) collapsed.push('meterRT + adapt -> fused compute exposure adapt');
+    if (hasAutoExposure) collapsed.push('meterRT + adapt -> native 64-bin compute viewer.renderer.setAutoExposure({ enabled: true })');
     if (hasAgx) collapsed.push('AgX/film tonemap -> native COMPOSITE_AGX_WGSL');
 
     const id = `postfx_manual_${manIdx}`;
@@ -190,7 +200,8 @@ export function matchPostFxPasses(passDag, programCtx) {
       nativePasses,
     });
 
-    const needsTier3 = hasCustomEffects.length > 0 || hasAutoExposure;
+    // Auto-exposure is now natively lowered to `viewer.renderer.setAutoExposure({ enabled: true })` (Wave 3)
+    const needsTier3 = hasCustomEffects.length > 0;
     dagNodes.push(
       createPassDagNode({
         id,
@@ -199,15 +210,14 @@ export function matchPostFxPasses(passDag, programCtx) {
         consumers: ['screen'],
         matchedSubsystem: 'mountViewer.cinemaPostFx',
         recommendedPrimitive: needsTier3
-          ? 'mountViewer({ ssao, taa, environment: { bloomStrength, toneMapping: "agx" } }) + 1 fused postProcess compute pass'
-          : 'mountViewer({ ssao, taa, environment: { bloomStrength, toneMapping: "agx" } })',
+          ? 'mountViewer({ ssao, taa, environment: { bloomStrength, toneMapping: "agx" } }) + setXeGTAO/setAutoExposure/setFroxelFog + 1 fused postProcess compute pass'
+          : 'mountViewer({ ssao, taa, environment: { bloomStrength, toneMapping: "agx" } }) + setXeGTAO/setAutoExposure',
         status: needsTier3 ? 'tier3_work_item' : 'lifted_tier2',
       }),
     );
 
     if (needsTier3) {
       const constructs = [
-        ...(hasAutoExposure ? ['32x32 log-luminance meter + 1x1 adapt ping-pong'] : []),
         ...hasCustomEffects.map((e) => `custom post-FX stage (${e})`),
       ];
       workItems.push(

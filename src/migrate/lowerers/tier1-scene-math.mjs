@@ -1322,6 +1322,7 @@ export function lowerSceneMath(ctx) {
         const canvasExpr = getObjectProp(ts, arg0, 'canvas');
         const aaExpr = getObjectProp(ts, arg0, 'antialias');
         const alphaExpr = getObjectProp(ts, arg0, 'alpha');
+        const tsExpr = getObjectProp(ts, arg0, 'trackTimestamp') ?? getObjectProp(ts, arg0, 'timestampQueries');
         rendererInfo.set(node.name.text, {
           varName: node.name.text,
           ctor,
@@ -1335,6 +1336,8 @@ export function lowerSceneMath(ctx) {
           containerExpr: canvasExpr ? canvasExpr.getText(sourceFile) : 'document.body',
           antialiasExpr: aaExpr ? aaExpr.getText(sourceFile) : null,
           alphaEnabled: alphaExpr ? alphaExpr.getText(sourceFile) === 'true' : null,
+          timestampQueries: tsExpr ? tsExpr.getText(sourceFile) === 'true' : null,
+          drsEnabled: null,
           sceneVar: null,
           cameraVar: null,
           tickFnText: null,
@@ -1398,7 +1401,16 @@ export function lowerSceneMath(ctx) {
       }
       if (ts.isIdentifier(recv) && rendererInfo.has(recv.text)) {
         const info = rendererInfo.get(recv.text);
-        if (method === 'setPixelRatio' || method === 'setSize' || method === 'setScissorTest' || method === 'setScissor') {
+        if (method === 'setPixelRatio') {
+          const argText = args[0]?.getText(sourceFile) ?? '';
+          // Static DPR initialization (`window.devicePixelRatio`) is handled natively by `mountViewer`;
+          // dynamic resolution scaling (`renderer.setPixelRatio(drsScale)` / `0.75`) lowers to `setDrsScale(...)`!
+          if (!argText || /devicePixelRatio/i.test(argText)) {
+            info.boilerplateStmts.push(node);
+          } else {
+            info.drsEnabled = true;
+          }
+        } else if (method === 'setSize' || method === 'setScissorTest' || method === 'setScissor') {
           info.boilerplateStmts.push(node);
         } else if (method === 'setAnimationLoop' && args.length >= 1) {
           info.tickFnText = args[0].getText(sourceFile);
@@ -1436,6 +1448,16 @@ export function lowerSceneMath(ctx) {
         } else if (lhs.name.text === 'outputColorSpace' || lhs.name.text === 'toneMappingExposure') {
           info.boilerplateStmts.push(node);
         }
+      } else if (
+        lhs.name.text === 'trackTimestamp' &&
+        ts.isPropertyAccessExpression(lhs.expression) &&
+        lhs.expression.name.text === 'backend' &&
+        ts.isIdentifier(lhs.expression.expression) &&
+        rendererInfo.has(lhs.expression.expression.text)
+      ) {
+        const info = rendererInfo.get(lhs.expression.expression.text);
+        info.timestampQueries = rhsText === 'true';
+        info.boilerplateStmts.push(node);
       } else if (
         ts.isPropertyAccessExpression(lhs.expression) &&
         lhs.expression.name.text === 'shadowMap' &&
@@ -1527,6 +1549,21 @@ export function lowerSceneMath(ctx) {
         const [x, y, w, h] = args.map((a) => a.getText(sourceFile));
         const rep = `${recvText}.setViews([{ rect: [(${x}) / ${recvText}.canvas.width, 1 - ((${y}) + (${h})) / ${recvText}.canvas.height, (${w}) / ${recvText}.canvas.width, (${h}) / ${recvText}.canvas.height] }])`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'setViewport->setViews')) {
+          stats.viewportsLowered++;
+          return;
+        }
+      }
+
+      // Dynamic `renderer.setPixelRatio(scale)` (non-DPR) / `renderer.setDrsScale(scale)` -> viewport sub-rect `setDrsScale(scale)`
+      if (
+        (method === 'setPixelRatio' || method === 'setDrsScale') &&
+        (recvType === 'WebGLRenderer' || recvType === 'WebGPURenderer' || viewerVarNames.has(recvText)) &&
+        args.length >= 1 &&
+        !/devicePixelRatio/i.test(args[0].getText(sourceFile))
+      ) {
+        const scaleArg = lowerMathSubExpr(args[0], ctx, bindings, localTypes, duckTypedParams);
+        const rep = `${recvText}.renderer?.setDrsScale?.(${scaleArg})`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'setPixelRatio->setDrsScale')) {
           stats.viewportsLowered++;
           return;
         }
@@ -1682,6 +1719,8 @@ export function lowerSceneMath(ctx) {
         if (alphaEnabled === true) optParts.push(`alphaMode: 'premultiplied'`);
         if (info?.shadowsEnabled === true) optParts.push('shadows: true');
         else if (info?.shadowsEnabled === false) optParts.push('shadows: false');
+        if (info?.timestampQueries === true) optParts.push('timestampQueries: true');
+        if (info?.drsEnabled === true) optParts.push('drs: true');
         const ecoPostFx = ctx.ecosystemPostFx ?? null;
         if (ecoPostFx?.ssao === 'true') optParts.push('ssao: true');
         const effectiveToneMapping = info?.toneMapping ?? (ecoPostFx?.toneMapping ? ecoPostFx.toneMapping.replace(/^['"]|['"]$/g, '') : null) ?? (alphaEnabled === true ? 'none' : null);
@@ -1706,6 +1745,22 @@ export function lowerSceneMath(ctx) {
         }
         const mountCall = `await mountViewer(${container}, ${sceneExpr}, { ${optParts.join(', ')} })`;
 
+        // Build live Wave 3 renderer calls (`setXeGTAO`, `setDoF`, `setFroxelFog`, `setAutoExposure`, `setStyle`, `setPreSkin`, `setDecals`, `setAreaLights`)
+        const w3 = ecoPostFx?.wave3 ?? null;
+        const buildWave3Lines = (vExpr) => {
+          if (!w3) return [];
+          const out = [];
+          if (w3.xegtao) out.push(`${vExpr}.renderer?.setXeGTAO?.(${w3.xegtao});`);
+          if (w3.dof) out.push(`${vExpr}.renderer?.setDoF?.(${w3.dof});`);
+          if (w3.froxelFog) out.push(`${vExpr}.renderer?.setFroxelFog?.(${w3.froxelFog});`);
+          if (w3.autoExposure) out.push(`${vExpr}.renderer?.setAutoExposure?.(${w3.autoExposure});`);
+          if (w3.style) out.push(`${vExpr}.renderer?.setStyle?.(${w3.style});`);
+          if (w3.preSkin) out.push(`${vExpr}.renderer?.setPreSkin?.(true);`);
+          if (w3.hasDecals && sceneMatch?.name) out.push(`if (${sceneMatch.name}.decals?.length) ${vExpr}.renderer?.setDecals?.(${sceneMatch.name}.decals);`);
+          if (w3.hasAreaLights && sceneMatch?.name) out.push(`if (${sceneMatch.name}.areaLights?.length) ${vExpr}.renderer?.setAreaLights?.(${sceneMatch.name}.areaLights);`);
+          return out;
+        };
+
         // Prevent TDZ ReferenceError: if `scene` or `camera` is declared AFTER `renderer` in the same scope,
         // defer `mountViewer(...)` until right after the later declaration instead of hoisting it into TDZ!
         const deferredDecls = [sceneMatch, camMatch].filter(
@@ -1723,10 +1778,12 @@ export function lowerSceneMath(ctx) {
             `${ctor}->deferDecl`,
           );
           if (declReplaced) {
+            const w3Lines = buildWave3Lines(info.varName);
+            const suffix = w3Lines.length > 0 ? `\n${w3Lines.map((l) => `${indent}${l}`).join('\n')}` : '';
             emitInsert(
               ctx,
               anchor.stmtEnd,
-              `\n${indent}${info.varName} = ${mountCall};`,
+              `\n${indent}${info.varName} = ${mountCall};${suffix}`,
               `${ctor}->mountViewerAfterTdz`,
             );
             stats.renderersLowered++;
@@ -1734,7 +1791,28 @@ export function lowerSceneMath(ctx) {
           }
         }
 
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), mountCall, `${ctor}->mountViewer`)) {
+        if (info?.varStmt && info.varStmt.declarationList.declarations.length === 1) {
+          const w3Lines = buildWave3Lines(info.varName);
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), mountCall, `${ctor}->mountViewer`)) {
+            if (w3Lines.length > 0) {
+              const indent = info.indent ?? '';
+              emitInsert(
+                ctx,
+                info.varStmt.getEnd(),
+                `\n${w3Lines.map((l) => `${indent}${l}`).join('\n')}`,
+                `${ctor}->wave3PostMount`,
+              );
+            }
+            stats.renderersLowered++;
+            return;
+          }
+        }
+
+        const inlineW3 = buildWave3Lines('_v');
+        const finalExpr = inlineW3.length > 0
+          ? `await (async (_v) => { ${inlineW3.join(' ')} return _v; })(${mountCall})`
+          : mountCall;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), finalExpr, `${ctor}->mountViewer`)) {
           stats.renderersLowered++;
           return;
         }

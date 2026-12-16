@@ -1026,7 +1026,9 @@ export function lowerGeomMat(ctx) {
           const l = lightVarNodes.get(argName);
           const rep = l.isEnvLight
             ? `Object.assign(${sceneExpr}.environment, ${argName})`
-            : `${sceneExpr}.addLight(${argName})`;
+            : l.ctor === 'RectAreaLight'
+              ? `${sceneExpr}.addAreaLight(${argName})`
+              : `${sceneExpr}.addLight(${argName})`;
           if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `scene.addLight:${argName}`)) return;
         }
       }

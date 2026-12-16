@@ -275,7 +275,7 @@ export async function migrateThreeRepo(input, opts = {}) {
 
     const hasImplicitEcosystemOrXr =
       /\bnavigator\.xr\b|\.xr\.(?:enabled|setAnimationLoop)\b/.test(originalText) ||
-      (/<[ \t]*(?:mesh|group|instancedMesh|boxGeometry|sphereGeometry|planeGeometry|cylinderGeometry|torusGeometry|meshStandardMaterial|meshPhysicalMaterial|meshBasicMaterial|ambientLight|directionalLight|pointLight|spotLight)\b/.test(originalText) &&
+      (/<[ \t]*(?:mesh|skinnedMesh|group|instancedMesh|boxGeometry|sphereGeometry|planeGeometry|cylinderGeometry|torusGeometry|meshStandardMaterial|meshPhysicalMaterial|meshBasicMaterial|ambientLight|directionalLight|pointLight|spotLight|rectAreaLight)\b/.test(originalText) &&
         /\.[jt]sx$/i.test(relFile));
 
     if (

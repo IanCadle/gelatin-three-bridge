@@ -48,10 +48,12 @@ const R3F_LIGHT_TAGS = new Set([
   'pointLight',
   'spotLight',
   'hemisphereLight',
+  'rectAreaLight',
 ]);
 
 const R3F_INTRINSIC_TAGS = new Set([
   'mesh',
+  'skinnedMesh',
   'group',
   'instancedMesh',
   'primitive',
@@ -609,7 +611,7 @@ function compileR3fSubtree(nodes, state) {
         continue;
       }
 
-      // 10. `@react-three/postprocessing` `<EffectComposer>` -> fold directly into native HDR post-FX options!
+      // 10. `@react-three/postprocessing` `<EffectComposer>` -> fold directly into native HDR post-FX + live Wave 3 GPU APIs!
       if (imp?.pkg === 'postfx' && kind === 'EffectComposer') {
         for (const sub of children) {
           const subOpen = getJsxOpening(ts, sub);
@@ -623,24 +625,112 @@ function compileR3fSubtree(nodes, state) {
             if (subAttrs.has('luminanceThreshold')) {
               state.canvasHints.environment.bloomThreshold = subAttrs.get('luminanceThreshold').rawText;
             }
-          } else if (subKind === 'SSAO' || subKind === 'N8AO') {
+          } else if (subKind === 'SSAO' || subKind === 'N8AO' || subKind === 'GTAO') {
             state.canvasHints.ssao = 'true';
-            if (subAttrs.has('intensity')) state.canvasHints.environment.ssaoStrength = subAttrs.get('intensity').rawText;
-            if (subAttrs.has('radius') || subAttrs.has('aoRadius')) {
-              state.canvasHints.environment.ssaoRadius = (subAttrs.get('radius') ?? subAttrs.get('aoRadius')).rawText;
-            }
+            const intensity = subAttrs.get('intensity')?.rawText;
+            const radius = (subAttrs.get('radius') ?? subAttrs.get('aoRadius'))?.rawText;
+            const halfRes = subAttrs.get('halfRes')?.rawText;
+            if (intensity) state.canvasHints.environment.ssaoStrength = intensity;
+            if (radius) state.canvasHints.environment.ssaoRadius = radius;
+            const xParts = ['aoOnly: true'];
+            if (radius) xParts.push(`radius: ${radius}`);
+            if (intensity) xParts.push(`intensity: ${intensity}`);
+            if (halfRes) xParts.push(`halfRes: ${halfRes}`);
+            state.readyStmts.push(`viewer.renderer?.setXeGTAO?.({ ${xParts.join(', ')} });`);
           } else if (subKind === 'ToneMapping') {
             state.canvasHints.toneMapping = `'agx'`;
+            if (subAttrs.has('adaptive') && subAttrs.get('adaptive').rawText !== 'false') {
+              const aeParts = ['enabled: true'];
+              if (subAttrs.has('adaptationRate')) aeParts.push(`adaptSpeedUp: ${subAttrs.get('adaptationRate').rawText}`);
+              if (subAttrs.has('middleGrey')) aeParts.push(`keyValue: ${subAttrs.get('middleGrey').rawText}`);
+              state.readyStmts.push(`viewer.renderer?.setAutoExposure?.({ ${aeParts.join(', ')} });`);
+            }
+          } else if (subKind === 'AutoExposure') {
+            const aeParts = ['enabled: true'];
+            const rate = (subAttrs.get('adaptationRate') ?? subAttrs.get('adaptSpeedUp'))?.rawText;
+            const keyVal = (subAttrs.get('keyValue') ?? subAttrs.get('middleGrey'))?.rawText;
+            if (rate) aeParts.push(`adaptSpeedUp: ${rate}`);
+            if (keyVal) aeParts.push(`keyValue: ${keyVal}`);
+            if (subAttrs.has('minExposure')) aeParts.push(`minExposure: ${subAttrs.get('minExposure').rawText}`);
+            if (subAttrs.has('maxExposure')) aeParts.push(`maxExposure: ${subAttrs.get('maxExposure').rawText}`);
+            state.readyStmts.push(`viewer.renderer?.setAutoExposure?.({ ${aeParts.join(', ')} });`);
+          } else if (subKind === 'VolumetricFog' || subKind === 'FroxelFog' || subKind === 'GodRays') {
+            const fParts = [`density: ${subAttrs.get('density')?.rawText ?? '0.015'}`];
+            if (subAttrs.has('heightFalloff')) fParts.push(`heightFalloff: ${subAttrs.get('heightFalloff').rawText}`);
+            const aniso = (subAttrs.get('anisotropy') ?? subAttrs.get('scattering'))?.rawText;
+            if (aniso) fParts.push(`anisotropy: ${aniso}`);
+            const maxDist = (subAttrs.get('maxDistance') ?? subAttrs.get('far'))?.rawText;
+            if (maxDist) fParts.push(`maxDistance: ${maxDist}`);
+            state.readyStmts.push(`viewer.renderer?.setFroxelFog?.({ ${fParts.join(', ')} });`);
+          } else if (subKind === 'Outline') {
+            const sParts = [`mode: 'toon'`, 'outlineEnabled: true'];
+            const w = (subAttrs.get('edgeStrength') ?? subAttrs.get('outlineWidth'))?.rawText;
+            const c = subAttrs.get('visibleEdgeColor') ?? subAttrs.get('outlineColor');
+            if (w) sParts.push(`outlineWidth: ${w}`);
+            if (c) sParts.push(`outlineColor: ${lowerAttrColor(c, ctx, threeBindings)}`);
+            state.readyStmts.push(`viewer.renderer?.setStyle?.({ ${sParts.join(', ')} });`);
           } else if (subKind === 'Vignette') {
             state.canvasHints.environment.vignette = subAttrs.get('darkness')?.rawText ?? '0.35';
           } else if (subKind === 'ChromaticAberration') {
             state.canvasHints.postFxNotes.push('ChromaticAberration -> native HDR post-FX lens option');
             state.canvasHints.environment.vignette = state.canvasHints.environment.vignette ?? '0.15';
           } else if (subKind === 'DepthOfField') {
-            state.canvasHints.postFxNotes.push('DepthOfField -> native HDR post-FX focus option');
+            const dParts = ['enabled: true', `focusDistance: ${subAttrs.get('focusDistance')?.rawText ?? '5'}`];
+            if (subAttrs.has('aperture')) dParts.push(`aperture: ${subAttrs.get('aperture').rawText}`);
+            const fl = (subAttrs.get('focalLength') ?? subAttrs.get('focalLengthMm'))?.rawText;
+            if (fl) dParts.push(`focalLengthMm: ${fl}`);
+            if (subAttrs.has('bokehScale')) dParts.push(`maxCocPx: (${subAttrs.get('bokehScale').rawText}) * 4`);
+            state.readyStmts.push(`viewer.renderer?.setDoF?.({ ${dParts.join(', ')} });`);
           }
         }
         state.stats.postfxLowered++;
+        continue;
+      }
+
+      // 10b. Drei `<Decal />` -> native clustered GPU OBB `scene.addDecal` + `viewer.renderer?.setDecals`
+      if (imp?.pkg === 'drei' && kind === 'Decal') {
+        const id = attrs.get('name')?.stringValue ?? nextId('decal');
+        const pos = lowerVec3Attr(ts, attrs.get('position'), sf) ?? parentPosExpr ?? '[0, 0, 0]';
+        const decalFields = [`id: ${JSON.stringify(id)}`, `pos: ${pos}`];
+        if (attrs.has('rotation')) {
+          const r = lowerRotationAttr(ts, attrs.get('rotation'), sf, ctx);
+          decalFields.push(`${r.key}: ${r.expr}`);
+        }
+        if (attrs.has('scale')) {
+          const sc = lowerVec3Attr(ts, attrs.get('scale'), sf);
+          decalFields.push(`halfExtents: ((_s) => [_s[0] * 0.5, _s[1] * 0.5, _s[2] * 0.5])(${sc})`);
+        } else {
+          decalFields.push(`halfExtents: [0.5, 0.5, 0.5]`);
+        }
+        if (attrs.has('map')) decalFields.push(`baseColorTexture: ${attrs.get('map').rawText}`);
+        if (attrs.has('color')) decalFields.push(`color: ${lowerAttrColor(attrs.get('color'), ctx, threeBindings)}`);
+        if (attrs.has('opacity')) decalFields.push(`opacity: ${attrs.get('opacity').rawText}`);
+        for (const sub of children) {
+          const subOpen = getJsxOpening(ts, sub);
+          if (!subOpen) continue;
+          const subTag = getTagNameText(ts, subOpen.tagName, sf);
+          if (R3F_MAT_TAGS.has(subTag)) {
+            const { attrs: subAttrs } = getJsxAttrsMap(ts, subOpen, sf);
+            if (subAttrs.has('map') && !attrs.has('map')) decalFields.push(`baseColorTexture: ${subAttrs.get('map').rawText}`);
+            if (subAttrs.has('color') && !attrs.has('color')) decalFields.push(`color: ${lowerAttrColor(subAttrs.get('color'), ctx, threeBindings)}`);
+            if (subAttrs.has('opacity') && !attrs.has('opacity')) decalFields.push(`opacity: ${subAttrs.get('opacity').rawText}`);
+            if (subAttrs.has('roughness')) decalFields.push(`roughness: ${subAttrs.get('roughness').rawText}`);
+          }
+        }
+        const desc = `{ ${decalFields.join(', ')} }`;
+        state.sceneStmts.push(`scene.addDecal(${desc});`);
+        state.decalDescs.push(desc);
+        state.stats.dreiLowered++;
+        continue;
+      }
+
+      // 10c. Drei `<AdaptiveDpr />` / `<PerformanceMonitor />` -> native viewport sub-rect DRS (`drs={true}` + `setDrsScale`)
+      if (imp?.pkg === 'drei' && (kind === 'AdaptiveDpr' || kind === 'PerformanceMonitor')) {
+        state.canvasHints.drs = 'true';
+        if (attrs.has('onChange')) {
+          state.readyStmts.push(`viewer.renderer?.setDrsScale?.(1.0);`);
+        }
+        state.stats.dreiLowered++;
         continue;
       }
 
@@ -688,7 +778,7 @@ function compileR3fSubtree(nodes, state) {
         continue;
       }
 
-      // 13. R3F Lights (`<ambientLight>`, `<directionalLight>`, `<pointLight>`, `<spotLight>`, `<hemisphereLight>`)
+      // 13. R3F Lights (`<ambientLight>`, `<directionalLight>`, `<pointLight>`, `<spotLight>`, `<hemisphereLight>`, `<rectAreaLight>`)
       if (R3F_LIGHT_TAGS.has(tag)) {
         if (tag === 'ambientLight') {
           const intensity = attrs.get('intensity')?.rawText ?? '0.35';
@@ -705,7 +795,25 @@ function compileR3fSubtree(nodes, state) {
           const pos = lowerVec3Attr(ts, attrs.get('position'), sf);
           if (pos) fields.push(`sunDir: ${pos}`);
           if (attrs.has('castShadow')) state.canvasHints.shadows = 'true';
+          if (attrs.has('shadow-autoUpdate')) fields.push(`shadowAutoUpdate: ${attrs.get('shadow-autoUpdate').rawText}`);
+          if (attrs.has('shadow-normalBias')) fields.push(`shadowNormalBias: ${attrs.get('shadow-normalBias').rawText}`);
+          const sbParts = [];
+          for (const k of ['left', 'right', 'bottom', 'top', 'near', 'far']) {
+            const attrKey = `shadow-camera-${k}`;
+            if (attrs.has(attrKey)) sbParts.push(`${k}: ${attrs.get(attrKey).rawText}`);
+          }
+          if (sbParts.length > 0) fields.push(`shadowBounds: { ${sbParts.join(', ')} }`);
           state.sceneStmts.push(`Object.assign(scene.environment, { ${fields.join(', ')} });`);
+        } else if (tag === 'rectAreaLight') {
+          const fields = [`type: 'rect'`];
+          fields.push(`color: ${attrs.has('color') ? lowerAttrColor(attrs.get('color'), ctx, threeBindings) : `'#ffffff'`}`);
+          fields.push(`intensity: ${attrs.get('intensity')?.rawText ?? '5'}`);
+          fields.push(`pos: ${lowerVec3Attr(ts, attrs.get('position'), sf) ?? parentPosExpr ?? '[0, 2, 0]'}`);
+          fields.push(`width: ${attrs.get('width')?.rawText ?? '2'}`);
+          fields.push(`height: ${attrs.get('height')?.rawText ?? '2'}`);
+          const desc = `{ ${fields.join(', ')} }`;
+          state.sceneStmts.push(`scene.addAreaLight(${desc});`);
+          state.areaLightDescs.push(desc);
         } else if (tag === 'pointLight' || tag === 'spotLight') {
           const fields = [`type: '${tag === 'pointLight' ? 'point' : 'spot'}'`];
           fields.push(`color: ${attrs.has('color') ? lowerAttrColor(attrs.get('color'), ctx, threeBindings) : `'#ffffff'`}`);
@@ -719,10 +827,11 @@ function compileR3fSubtree(nodes, state) {
         continue;
       }
 
-      // 14. R3F `<mesh>`
-      if (tag === 'mesh') {
+      // 14. R3F `<mesh>` & `<skinnedMesh>`
+      if (tag === 'mesh' || tag === 'skinnedMesh') {
         let geomExpr = attrs.get('geometry')?.rawText ?? null;
         let matExpr = attrs.get('material')?.rawText ?? null;
+        const nestedDecals = [];
         for (const sub of children) {
           const subOpen = getJsxOpening(ts, sub);
           if (!subOpen) continue;
@@ -733,6 +842,8 @@ function compileR3fSubtree(nodes, state) {
             geomExpr = lowerR3fGeometryTag(ts, subTag, subAttrs, sf, ctx);
           } else if (R3F_MAT_TAGS.has(subTag) || (subImp?.pkg === 'drei' && subImp.name === 'MeshReflectorMaterial')) {
             matExpr = lowerR3fMaterialTag(ts, subImp?.name ?? subTag, subAttrs, sf, ctx, threeBindings, state.canvasHints);
+          } else if (subImp?.pkg === 'drei' && subImp.name === 'Decal') {
+            nestedDecals.push(sub);
           }
         }
         if (!geomExpr) {
@@ -741,7 +852,7 @@ function compileR3fSubtree(nodes, state) {
         }
         if (!matExpr) matExpr = `{ color: '#cccccc', roughness: 0.5 }`;
 
-        const id = attrs.get('name')?.stringValue ?? nextId('mesh');
+        const id = attrs.get('name')?.stringValue ?? nextId(tag === 'skinnedMesh' ? 'skinned' : 'mesh');
         const xform = [];
         const pos = lowerVec3Attr(ts, attrs.get('position'), sf) ?? parentPosExpr;
         if (pos) xform.push(`pos: ${pos}`);
@@ -753,6 +864,11 @@ function compileR3fSubtree(nodes, state) {
         if (attrs.has('castShadow')) xform.push(`castShadow: ${attrs.get('castShadow').rawText}`);
         if (attrs.has('receiveShadow')) xform.push(`receiveShadow: ${attrs.get('receiveShadow').rawText}`);
         if (attrs.has('visible')) xform.push(`visible: ${attrs.get('visible').rawText}`);
+        if (tag === 'skinnedMesh') {
+          const skel = attrs.get('skeleton')?.rawText;
+          xform.push(skel ? `skinIndex: scene.addSkin(${skel})` : `skinIndex: 0`);
+          state.hasPreSkin = true;
+        }
         const xformArg = xform.length > 0 ? `, { ${xform.join(', ')} }` : '';
         state.sceneStmts.push(`scene.add(${JSON.stringify(id)}, ${geomExpr}, ${matExpr}${xformArg});`);
         if (attrs.has('ref')) {
@@ -760,6 +876,7 @@ function compileR3fSubtree(nodes, state) {
           state.sceneStmts.push(`if (${refText} && typeof ${refText} === 'object') ${refText}.current = { id: ${JSON.stringify(id)}, position: { x: 0, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 } };`);
           state.trackedRefs.push(refText);
         }
+        if (nestedDecals.length > 0) emitNodes(nestedDecals, pos, parentGroupVars);
         state.stats.r3fLowered++;
         continue;
       }
@@ -823,6 +940,7 @@ function compileR3fSubtree(nodes, state) {
         const propsArg = propEntries.length > 0 ? `{ ${propEntries.join(', ')} }` : '{}';
         const awaitPfx = comp.isAsync ? 'await ' : '';
         if (comp.isAsync) state.hasAsyncPopulate = true;
+        if (comp.hasPreSkin) state.hasPreSkin = true;
         state.sceneStmts.push(`${awaitPfx}populate_${tag}(scene, ${propsArg}, _registerTick);`);
         state.stats.r3fLowered++;
         continue;
@@ -985,9 +1103,12 @@ export function lowerR3fDrei(ctx) {
       tickStmts: [],
       trackedRefs: [],
       htmlOverlays: [],
+      decalDescs: [],
+      areaLightDescs: [],
+      hasPreSkin: false,
       physicsInit: null,
       physicsBodyStmts: [],
-      canvasHints: { camera: {}, environment: {}, shadows: null, interactive: null, ssr: false, ssao: null, toneMapping: null, postFxNotes: [] },
+      canvasHints: { camera: {}, environment: {}, shadows: null, interactive: null, ssr: false, ssao: null, toneMapping: null, drs: null, timestampQueries: null, postFxNotes: [] },
       stats,
     };
     const rootChildren = ts.isJsxFragment(comp.returnJsx) ? comp.returnJsx.children : [comp.returnJsx];
@@ -1034,6 +1155,9 @@ export function lowerR3fDrei(ctx) {
                 addImport(ctx, '@gelatin/engine/gltf', 'loadGLB');
                 isAsyncHelper = true;
                 rep = `await loadGLB(${urlText})`;
+              } else if (/KTX2/i.test(loaderText)) {
+                // Native compressed GPU `.ktx2` URL passthrough (0 uncompressed CPU expansion!)
+                rep = urlText;
               } else {
                 rep = urlText;
               }
@@ -1085,6 +1209,7 @@ export function lowerR3fDrei(ctx) {
       emitPatch(ctx, comp.stmtNode.getStart(sourceFile), comp.stmtNode.getEnd(), fnDef, `r3f-standalone-component:${compName}`);
     }
     comp.isAsync = isAsyncHelper;
+    comp.hasPreSkin = subState.hasPreSkin;
   }
 
   // Lower each `<Canvas ...>...</Canvas>` into idiomatic `<GelatinCanvas ... />`
@@ -1113,6 +1238,9 @@ export function lowerR3fDrei(ctx) {
       tickStmts: [],
       trackedRefs: [],
       htmlOverlays: [],
+      decalDescs: [],
+      areaLightDescs: [],
+      hasPreSkin: false,
       physicsInit: null,
       physicsBodyStmts: [],
       canvasHints: {
@@ -1123,6 +1251,8 @@ export function lowerR3fDrei(ctx) {
         ssr: false,
         ssao: null,
         toneMapping: null,
+        drs: null,
+        timestampQueries: null,
         postFxNotes: [],
       },
       stats,
@@ -1154,6 +1284,12 @@ export function lowerR3fDrei(ctx) {
       } else if (k === 'gl' && a.exprNode) {
         const aa = extractObjectPropText(ts, a.exprNode, 'antialias', sourceFile);
         if (aa) antialias = aa;
+        const tsTrack = extractObjectPropText(ts, a.exprNode, 'trackTimestamp', sourceFile) ?? extractObjectPropText(ts, a.exprNode, 'timestampQueries', sourceFile);
+        if (tsTrack === 'true') state.canvasHints.timestampQueries = 'true';
+      } else if (k === 'timestampQueries') {
+        state.canvasHints.timestampQueries = a.rawText === 'false' ? 'false' : 'true';
+      } else if (k === 'drs') {
+        state.canvasHints.drs = a.rawText === 'false' ? 'false' : 'true';
       } else if (k === 'className' || k === 'style' || k === 'id' || k === 'aria-label' || k === 'role' || k === 'title') {
         passthroughProps.push(a.kind === 'string' ? `${k}=${a.rawText}` : `${k}={${a.rawText}}`);
       }
@@ -1194,9 +1330,21 @@ export function lowerR3fDrei(ctx) {
     if (state.canvasHints.ssao !== null) propsOut.push(`ssao={${state.canvasHints.ssao}}`);
     if (state.canvasHints.ssr) propsOut.push(`ssr={true}`);
     if (state.canvasHints.toneMapping !== null) propsOut.push(`toneMapping={${state.canvasHints.toneMapping}}`);
+    if (state.canvasHints.timestampQueries !== null) propsOut.push(`timestampQueries={${state.canvasHints.timestampQueries}}`);
+    if (state.canvasHints.drs !== null) propsOut.push(`drs={${state.canvasHints.drs}}`);
     if (maxDpr !== null) propsOut.push(`maxDpr={${maxDpr}}`);
     if (continuous !== null) propsOut.push(`continuous={${continuous}}`);
     if (antialias !== null) propsOut.push(`antialias={${antialias}}`);
+
+    if (state.decalDescs.length > 0) {
+      state.readyStmts.push(`viewer.renderer?.setDecals?.([${state.decalDescs.join(', ')}]);`);
+    }
+    if (state.areaLightDescs.length > 0) {
+      state.readyStmts.push(`viewer.renderer?.setAreaLights?.([${state.areaLightDescs.join(', ')}]);`);
+    }
+    if (state.hasPreSkin) {
+      state.readyStmts.push(`viewer.renderer?.setPreSkin?.(true);`);
+    }
 
     if (state.readyStmts.length > 0) {
       propsOut.push(`onReady={(viewer) => {\n      ${state.readyStmts.join('\n      ')}\n    }}`);
@@ -1278,6 +1426,9 @@ export function lowerR3fDrei(ctx) {
         if (/GLTF/i.test(loaderText)) {
           addImport(ctx, '@gelatin/engine/gltf', 'loadGLB');
           rep = `loadGLB(${urlText})`;
+        } else if (/KTX2/i.test(loaderText)) {
+          // Native compressed GPU `.ktx2` URL passthrough (0 uncompressed CPU decode!)
+          rep = urlText;
         } else if (/RGBE|EXR|HDR/i.test(loaderText)) {
           rep = `{ hdriUrl: ${urlText} }`;
         } else {

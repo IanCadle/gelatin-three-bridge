@@ -577,6 +577,8 @@ export class WebGLRenderer {
     this._lastEnvPatch = null;
     this._lastEnvKey = '';
     this._lastLightsKey = '';
+    this._lastAreaLightsKey = '';
+    this._drsScale = 1.0;
     this._hasCustomObjects = false;
     this._dirtyPosIds = [];
     this._dirtyPosBuf = new Float32Array(256 * 3);
@@ -703,7 +705,7 @@ export class WebGLRenderer {
         'texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc',
         'subgroups', 'shader-f16', 'primitive-index',
         'rg11b10ufloat-renderable', 'float32-filterable',
-        ...(this.parameters.trackTimestamp ? ['timestamp-query'] : []),
+        ...((this.parameters.trackTimestamp || this.parameters.timestampQueries) ? ['timestamp-query'] : []),
       ];
       const requiredFeatures = wantedFeatures.filter((f) => adapter.features?.has?.(f));
       const desc = {};
@@ -724,6 +726,7 @@ export class WebGLRenderer {
       shadows: true,
       shadowSize: 2048,
       toneMapping: toneName,
+      timestampQueries: Boolean(this.parameters.trackTimestamp || this.parameters.timestampQueries),
       pbrLayers: [],
       ...(preLightingHook ? { preLightingHook } : {}),
       environment: this._lastEnvPatch ?? {
@@ -957,6 +960,12 @@ export class WebGLRenderer {
 
   setPixelRatio(r) { this._pixelRatio = Math.max(0.25, Number(r) || 1); this.setSize(this._width, this._height, false); }
   getPixelRatio() { return this._pixelRatio; }
+  setDrsScale(scale) {
+    const s = Math.max(0.5, Math.min(1.0, Number(scale) || 1.0));
+    this._drsScale = s;
+    return this._g4Renderer?.setDrsScale?.(s) ?? s;
+  }
+  getDrsScale() { return this._g4Renderer?.getDrsScale?.() ?? this._drsScale ?? 1.0; }
   setSize(width, height, updateStyle = true) {
     this._width = Math.max(1, width | 0);
     this._height = Math.max(1, height | 0);
@@ -1295,6 +1304,7 @@ export class WebGLRenderer {
     }));
 
     const lights = this._syncLights ?? (this._syncLights = []); lights.length = 0;
+    const areaLights = this._syncAreaLights ?? (this._syncAreaLights = []); areaLights.length = 0;
     let sunDir = null, sunColor = [1, 1, 1], sunIntensity = 0, sunCastShadow = false, sunLightObj = null;
     let rimDir = null, rimColor = [0, 0, 0];
     let ambR = 0, ambG = 0, ambB = 0;
@@ -1323,6 +1333,7 @@ export class WebGLRenderer {
     };
 
     let lightsHash = '';
+    let areaLightsHash = '';
     const hasFrustum = Boolean(camera && !this._renderTarget);
     if (hasFrustum) {
       _projScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -1375,6 +1386,22 @@ export class WebGLRenderer {
         const outer = obj.angle ?? Math.PI / 3;
         lights.push({ type: 'spot', pos: [px, py, pz], dir: [d.x, d.y, d.z], color: [obj.color.r, obj.color.g, obj.color.b], intensity: obj.intensity, range: obj.distance || 50, outerCone: outer, innerCone: outer * (1 - (obj.penumbra ?? 0)), castShadow: obj.castShadow });
         lightsHash += `s${px.toFixed(3)},${py.toFixed(3)},${pz.toFixed(3)},${d.x.toFixed(3)},${d.y.toFixed(3)},${obj.intensity.toFixed(2)};`;
+        return;
+      }
+      if (obj.isRectAreaLight) {
+        const p = obj.getWorldPosition(_tmpV3a);
+        const px = p.x, py = p.y, pz = p.z;
+        const w = obj.width ?? 10;
+        const h = obj.height ?? 10;
+        areaLights.push({
+          type: 'rect',
+          pos: [px, py, pz],
+          color: [obj.color.r, obj.color.g, obj.color.b],
+          intensity: obj.intensity ?? 1,
+          width: w,
+          height: h,
+        });
+        areaLightsHash += `a${px.toFixed(3)},${py.toFixed(3)},${pz.toFixed(3)},${w.toFixed(2)},${h.toFixed(2)},${(obj.intensity ?? 1).toFixed(2)};`;
         return;
       }
       if (obj.isAmbientLight) {
@@ -1763,6 +1790,7 @@ export class WebGLRenderer {
     this._lastEnvPatch = envPatch;
     Object.assign(g4Scene.environment, envPatch);
     g4Scene.lights = lights;
+    if (areaLights.length > 0 || g4Scene.areaLights?.length) g4Scene.areaLights = areaLights;
 
     const envKey = `${envPatch.exposure}|${envPatch.sunIntensity}|${sunDir ? `${sunDir[0].toFixed(4)},${sunDir[1].toFixed(4)},${sunDir[2].toFixed(4)}` : ''}|${envPatch.shadowStrength}|${calibratedAmbient.toFixed(4)}|${envPatch.bloomStrength}|${envPatch.bloomThreshold}|${bgCol[0].toFixed(4)},${bgCol[1].toFixed(4)},${bgCol[2].toFixed(4)}|${bgIsHdri ? 1 : 0}|${envPatch.fogDensity ?? 0}`;
 
@@ -1771,6 +1799,7 @@ export class WebGLRenderer {
         this._g4SceneUploaded = true;
         this._lastEnvKey = envKey;
         this._lastLightsKey = lightsHash;
+        this._lastAreaLightsKey = areaLightsHash;
         g4.setScene(g4Scene);
       } else {
         if (dirtyPosCount > 0) {
@@ -1783,6 +1812,10 @@ export class WebGLRenderer {
         if (lightsHash !== this._lastLightsKey) {
           this._lastLightsKey = lightsHash;
           g4.setLights(lights);
+        }
+        if (areaLightsHash !== this._lastAreaLightsKey) {
+          this._lastAreaLightsKey = areaLightsHash;
+          g4.setAreaLights?.(areaLights);
         }
       }
       if (useNeutralHook) this._flushNativePost();
