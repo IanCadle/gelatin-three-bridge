@@ -330,6 +330,10 @@ export class Vector2 {
   min(v) { this.x = Math.min(this.x, v.x); this.y = Math.min(this.y, v.y); return this; }
   max(v) { this.x = Math.max(this.x, v.x); this.y = Math.max(this.y, v.y); return this; }
   clamp(mn, mx) { this.x = MathUtils.clamp(this.x, mn.x, mx.x); this.y = MathUtils.clamp(this.y, mn.y, mx.y); return this; }
+  floor() { this.x = Math.floor(this.x); this.y = Math.floor(this.y); return this; }
+  ceil() { this.x = Math.ceil(this.x); this.y = Math.ceil(this.y); return this; }
+  round() { this.x = Math.round(this.x); this.y = Math.round(this.y); return this; }
+  roundToZero() { this.x = Math.trunc(this.x); this.y = Math.trunc(this.y); return this; }
   negate() { this.x = -this.x; this.y = -this.y; return this; }
   dot(v) { return this.x * v.x + this.y * v.y; }
   cross(v) { return this.x * v.y - this.y * v.x; }
@@ -376,6 +380,8 @@ export class Vector3 {
   clampLength(mn, mx) { const l = this.length(); return this.divideScalar(l || 1).multiplyScalar(MathUtils.clamp(l, mn, mx)); }
   floor() { this.x = Math.floor(this.x); this.y = Math.floor(this.y); this.z = Math.floor(this.z); return this; }
   ceil() { this.x = Math.ceil(this.x); this.y = Math.ceil(this.y); this.z = Math.ceil(this.z); return this; }
+  round() { this.x = Math.round(this.x); this.y = Math.round(this.y); this.z = Math.round(this.z); return this; }
+  roundToZero() { this.x = Math.trunc(this.x); this.y = Math.trunc(this.y); this.z = Math.trunc(this.z); return this; }
   negate() { this.x = -this.x; this.y = -this.y; this.z = -this.z; return this; }
   dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z; }
   lengthSq() { return this.x * this.x + this.y * this.y + this.z * this.z; }
@@ -466,6 +472,10 @@ export class Vector4 {
   sub(v) { this.x -= v.x; this.y -= v.y; this.z -= v.z; this.w -= v.w; return this; }
   multiplyScalar(s) { this.x *= s; this.y *= s; this.z *= s; this.w *= s; return this; }
   divideScalar(s) { return this.multiplyScalar(1 / s); }
+  floor() { this.x = Math.floor(this.x); this.y = Math.floor(this.y); this.z = Math.floor(this.z); this.w = Math.floor(this.w); return this; }
+  ceil() { this.x = Math.ceil(this.x); this.y = Math.ceil(this.y); this.z = Math.ceil(this.z); this.w = Math.ceil(this.w); return this; }
+  round() { this.x = Math.round(this.x); this.y = Math.round(this.y); this.z = Math.round(this.z); this.w = Math.round(this.w); return this; }
+  roundToZero() { this.x = Math.trunc(this.x); this.y = Math.trunc(this.y); this.z = Math.trunc(this.z); this.w = Math.trunc(this.w); return this; }
   dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z + this.w * v.w; }
   lengthSq() { return this.dot(this); }
   length() { return Math.sqrt(this.lengthSq()); }

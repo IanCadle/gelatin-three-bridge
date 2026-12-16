@@ -42,6 +42,7 @@ import {
   evaluateStructuralParity,
   evaluateCameraPoseParity,
   evaluateRaycasterParity,
+  evaluateBehavioralJourneys,
   evaluateLeakCheck,
   aggregateAbbaReceipt,
 } from './gelatin-verify-convert.mjs';
@@ -705,5 +706,77 @@ describe('gelatin-verify-convert.mjs — Gates 1, 2, 3, 4 & 5 Pure Evaluators & 
     assert.ok(Math.abs(res.singleFrameMsSamples[0] - 4.3) < 0.05, `Expected 0.8 + 2.0 + 1.5 = 4.3ms single-frame, got ${res.singleFrameMsSamples[0]}`);
     assert.equal(res.pacedRaf.draws, 12);
     assert.equal(res.pacedRaf.intervalsOver25ms, 2);
+  });
+
+  it('Wave A1 Behavioral UI Journey Gate verifies non-blank panels, real pixel changes after interaction, zero swallowed errors, and valid non-blank exports', () => {
+    const W = 64, H = 64;
+    const before = renderSyntheticScene(W, H, { sphereShiftX: 0 });
+    const afterMoved = renderSyntheticScene(W, H, { sphereShiftX: 10 });
+    const blankTransparent = new Uint8Array(W * H * 4);
+    const flatGrey = new Uint8Array(W * H * 4);
+    for (let i = 0; i < flatGrey.length; i += 4) { flatGrey[i] = 128; flatGrey[i + 1] = 128; flatGrey[i + 2] = 128; flatGrey[i + 3] = 255; }
+
+    const validPng1 = encodePNG(before, W, H);
+    const validPng2 = encodePNG(afterMoved, W, H);
+    const blankPng = encodePNG(blankTransparent, W, H);
+    const validGlb = new Uint8Array(32);
+    const dv = new DataView(validGlb.buffer);
+    dv.setUint32(0, 0x46546c67, true); // 'glTF'
+    dv.setUint32(4, 2, true);          // version 2
+    dv.setUint32(8, 32, true);         // byteLength
+
+    // 1. Healthy interactive journey PASSES
+    const good = evaluateBehavioralJourneys([
+      {
+        name: 'rig-push-interaction',
+        width: W,
+        height: H,
+        beforeRgba: before,
+        afterRgba: afterMoved,
+        consoleErrors: [],
+        pageErrors: [],
+        uiErrors: [],
+      },
+      {
+        name: 'sprite-export-dialog',
+        width: W,
+        height: H,
+        panelRgba: before,
+        requireDistinctPayloads: true,
+        exportedPayloads: [
+          { name: 'frame-0.png', kind: 'png', bytes: validPng1 },
+          { name: 'frame-1.png', kind: 'png', bytes: validPng2 },
+          { name: 'tree.glb', kind: 'glb', bytes: validGlb },
+        ],
+      },
+    ]);
+    assert.equal(good.pass, true, `Expected valid journeys to pass: ${JSON.stringify(good.failures)}`);
+    assert.equal(good.summary.passed, 2);
+
+    // 2. Blank sprite dialog, no-op Push button, swallowed UI error banner, and blank/identical exports ALL FAIL
+    const bad = evaluateBehavioralJourneys([
+      { name: 'blank-sprite-dialog', width: W, height: H, panelRgba: blankTransparent },
+      { name: 'flat-grey-panel', width: W, height: H, panelRgba: flatGrey },
+      { name: 'noop-push-button', width: W, height: H, beforeRgba: before, afterRgba: before },
+      { name: 'swallowed-shader-error', width: W, height: H, panelRgba: before, uiStatusText: 'GPU preview unavailable' },
+      {
+        name: 'corrupt-and-duplicate-exports',
+        width: W,
+        height: H,
+        panelRgba: before,
+        requireDistinctPayloads: true,
+        exportedPayloads: [
+          { name: 'blank.png', kind: 'png', bytes: blankPng },
+          { name: 'bad.glb', kind: 'glb', bytes: new Uint8Array(20) },
+        ],
+      },
+    ]);
+    assert.equal(bad.pass, false);
+    assert.equal(bad.summary.failed, 5);
+    assert.ok(bad.failures.some((f) => f.journey === 'blank-sprite-dialog' && f.check === 'panelNonBlank'));
+    assert.ok(bad.failures.some((f) => f.journey === 'flat-grey-panel' && f.check === 'panelNonBlank'));
+    assert.ok(bad.failures.some((f) => f.journey === 'noop-push-button' && f.check === 'actionChangedPixels'));
+    assert.ok(bad.failures.some((f) => f.journey === 'swallowed-shader-error' && f.check === 'zeroErrors'));
+    assert.ok(bad.failures.some((f) => f.journey === 'corrupt-and-duplicate-exports' && f.check === 'exportsValid'));
   });
 });

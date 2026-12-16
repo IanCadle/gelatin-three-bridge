@@ -1060,7 +1060,16 @@ export function analyzePassGraph(programCtx) {
             if (comp && node.arguments[0]) {
               const arg0 = unwrapExpr(ts, node.arguments[0]);
               let passName = arg0.getText(sf).slice(0, 40);
-              if (ts.isNewExpression(arg0)) passName = arg0.expression.getText(sf).split('.').pop();
+              if (ts.isNewExpression(arg0)) {
+                passName = arg0.expression.getText(sf).split('.').pop();
+              } else if (ts.isIdentifier(arg0)) {
+                // Resolve local `const ao = new N8AOPostPass(...)` declaration constructor name
+                const sym = checker.getSymbolAtLocation(arg0);
+                const decl = sym?.valueDeclaration ?? sym?.getDeclarations?.()?.[0];
+                if (decl && ts.isVariableDeclaration(decl) && decl.initializer && ts.isNewExpression(decl.initializer)) {
+                  passName = decl.initializer.expression.getText(sf).split('.').pop();
+                }
+              }
               comp.passes.push(passName);
               emitPass(node, 'composer-pass', [{ id: comp.id, isScreen: false }], passName);
             }

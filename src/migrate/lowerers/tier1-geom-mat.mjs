@@ -586,7 +586,16 @@ export function lowerGeomMat(ctx) {
           });
         } else if (ctor === 'DirectionalLight' || ctor === 'HemisphereLight' || ctor === 'AmbientLight' || ctor === 'PointLight' || ctor === 'SpotLight' || ctor === 'RectAreaLight') {
           const isEnvLight = ctor === 'DirectionalLight' || ctor === 'HemisphereLight' || ctor === 'AmbientLight';
-          lightVarNodes.set(vName, { ctor, newNode: node.initializer, posExpr: null, isEnvLight, removeStmts: [] });
+          lightVarNodes.set(vName, {
+            ctor,
+            newNode: node.initializer,
+            posExpr: null,
+            isEnvLight,
+            shadowAutoUpdate: null,
+            shadowNormalBias: null,
+            shadowBounds: { left: null, right: null, bottom: null, top: null, near: null, far: null },
+            removeStmts: [],
+          });
         } else if (ctor === 'GLTFLoader') {
           gltfLoaderVars.add(vName);
         } else if (ctor === 'RGBELoader' || ctor === 'EXRLoader') {
@@ -655,11 +664,53 @@ export function lowerGeomMat(ctx) {
         }
       }
 
-      // Light position (`light.position.set(x, y, z)`)
+      // Light position (`light.position.set(x, y, z)`) and shadow camera setup (`sun.shadow.camera.updateProjectionMatrix()`, `sun.shadow.mapSize.set(...)`)
       if (ts.isPropertyAccessExpression(recv) && recv.name.text === 'position' && ts.isIdentifier(recv.expression) && lightVarNodes.has(recv.expression.text) && method === 'set' && args.length >= 3) {
         const info = lightVarNodes.get(recv.expression.text);
         info.posExpr = `[${args[0].getText(sourceFile)}, ${args[1].getText(sourceFile)}, ${args[2].getText(sourceFile)}]`;
         info.removeStmts.push(node);
+      }
+      if (
+        ts.isPropertyAccessExpression(recv) &&
+        recv.name.text === 'camera' &&
+        ts.isPropertyAccessExpression(recv.expression) &&
+        recv.expression.name.text === 'shadow' &&
+        ts.isIdentifier(recv.expression.expression) &&
+        lightVarNodes.has(recv.expression.expression.text) &&
+        method === 'updateProjectionMatrix'
+      ) {
+        lightVarNodes.get(recv.expression.expression.text).removeStmts.push(node);
+      }
+      if (
+        ts.isPropertyAccessExpression(recv) &&
+        recv.name.text === 'mapSize' &&
+        ts.isPropertyAccessExpression(recv.expression) &&
+        recv.expression.name.text === 'shadow' &&
+        ts.isIdentifier(recv.expression.expression) &&
+        lightVarNodes.has(recv.expression.expression.text) &&
+        method === 'set'
+      ) {
+        lightVarNodes.get(recv.expression.expression.text).removeStmts.push(node);
+      }
+      // `Object.assign(sun.shadow.camera, { left, right, top, bottom, near, far })`
+      if (
+        ts.isIdentifier(recv) && recv.text === 'Object' && method === 'assign' && args.length >= 2 &&
+        ts.isPropertyAccessExpression(args[0]) && args[0].name.text === 'camera' &&
+        ts.isPropertyAccessExpression(args[0].expression) && args[0].expression.name.text === 'shadow' &&
+        ts.isIdentifier(args[0].expression.expression) && lightVarNodes.has(args[0].expression.expression.text) &&
+        ts.isObjectLiteralExpression(args[1])
+      ) {
+        const info = lightVarNodes.get(args[0].expression.expression.text);
+        let matchedAny = false;
+        for (const p of args[1].properties) {
+          if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) continue;
+          const k = ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : null;
+          if (k && Object.prototype.hasOwnProperty.call(info.shadowBounds, k)) {
+            info.shadowBounds[k] = ts.isPropertyAssignment(p) ? p.initializer.getText(sourceFile) : p.name.text;
+            matchedAny = true;
+          }
+        }
+        if (matchedAny) info.removeStmts.push(node);
       }
 
       // Mesh transform (`mesh.position.set`, `mesh.rotation.set`, `mesh.scale.set`)
@@ -722,6 +773,37 @@ export function lowerGeomMat(ctx) {
       ) {
         const info = meshVarNodes.get(lhs.expression.expression.text);
         info.rotAxisMap[lhs.name.text] = rhs;
+        info.removeStmts.push(node);
+      }
+      // Static sun shadow configuration on DirectionalLight:
+      // `sun.castShadow = true`, `sun.shadow.autoUpdate = false`, `sun.shadow.normalBias = ...`,
+      // `sun.shadow.camera.{left,right,top,bottom,near,far} = ...`
+      if (lhs.name.text === 'castShadow' && ts.isIdentifier(lhs.expression) && lightVarNodes.has(lhs.expression.text)) {
+        lightVarNodes.get(lhs.expression.text).removeStmts.push(node);
+      }
+      if (
+        (lhs.name.text === 'autoUpdate' || lhs.name.text === 'normalBias' || lhs.name.text === 'bias') &&
+        ts.isPropertyAccessExpression(lhs.expression) &&
+        lhs.expression.name.text === 'shadow' &&
+        ts.isIdentifier(lhs.expression.expression) &&
+        lightVarNodes.has(lhs.expression.expression.text)
+      ) {
+        const info = lightVarNodes.get(lhs.expression.expression.text);
+        if (lhs.name.text === 'autoUpdate') info.shadowAutoUpdate = rhs.getText(sourceFile);
+        else if (lhs.name.text === 'normalBias') info.shadowNormalBias = rhs.getText(sourceFile);
+        info.removeStmts.push(node);
+      }
+      if (
+        (lhs.name.text === 'left' || lhs.name.text === 'right' || lhs.name.text === 'top' || lhs.name.text === 'bottom' || lhs.name.text === 'near' || lhs.name.text === 'far') &&
+        ts.isPropertyAccessExpression(lhs.expression) &&
+        lhs.expression.name.text === 'camera' &&
+        ts.isPropertyAccessExpression(lhs.expression.expression) &&
+        lhs.expression.expression.name.text === 'shadow' &&
+        ts.isIdentifier(lhs.expression.expression.expression) &&
+        lightVarNodes.has(lhs.expression.expression.expression.text)
+      ) {
+        const info = lightVarNodes.get(lhs.expression.expression.expression.text);
+        info.shadowBounds[lhs.name.text] = rhs.getText(sourceFile);
         info.removeStmts.push(node);
       }
     }
@@ -853,6 +935,40 @@ export function lowerGeomMat(ctx) {
     if (removeStmtSet.has(node)) {
       emitRemoveLine(ctx, node.getStart(sourceFile), node.getEnd(), 'remove-collapsed-setup');
       return;
+    }
+
+    // 0c. Static sun shadow invalidation & standalone shadowAutoUpdate lowering:
+    // `light.shadow.needsUpdate = true` / `renderer.shadowMap.needsUpdate = true` -> `viewer.invalidateSunShadow()`
+    // `renderer.shadowMap.autoUpdate = false` / standalone `light.shadow.autoUpdate = false` -> `viewer.setEnvironment({ shadowAutoUpdate: false })`
+    if (
+      ts.isExpressionStatement(node) &&
+      ts.isBinaryExpression(node.expression) &&
+      node.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(node.expression.left)
+    ) {
+      const lhs = node.expression.left;
+      const rhsText = node.expression.right.getText(sourceFile).trim();
+      if (
+        lhs.name.text === 'needsUpdate' &&
+        rhsText === 'true' &&
+        ts.isPropertyAccessExpression(lhs.expression) &&
+        (lhs.expression.name.text === 'shadow' || lhs.expression.name.text === 'shadowMap')
+      ) {
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), 'viewer.invalidateSunShadow();', 'staticShadow:needsUpdate->invalidateSunShadow')) {
+          stats.lightsLowered++;
+          return;
+        }
+      }
+      if (
+        lhs.name.text === 'autoUpdate' &&
+        ts.isPropertyAccessExpression(lhs.expression) &&
+        (lhs.expression.name.text === 'shadow' || lhs.expression.name.text === 'shadowMap')
+      ) {
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `viewer.setEnvironment({ shadowAutoUpdate: ${rhsText} });`, 'staticShadow:autoUpdate->setEnvironment')) {
+          stats.lightsLowered++;
+          return;
+        }
+      }
     }
 
     // 1. Loader, Scene.add, Raycaster, ShapeUtils, BufferGeometry & BufferAttribute method calls
@@ -1170,10 +1286,24 @@ export function lowerGeomMat(ctx) {
       if (ctor === 'DirectionalLight') {
         const color = args[0] ? lowerColorExpression(args[0], ctx, bindings, localTypes, duckTypedParams) : `'#ffffff'`;
         const intensity = args[1]?.getText(sourceFile) ?? '3';
-        let posExpr = null;
-        for (const l of lightVarNodes.values()) if (l.newNode === node) posExpr = l.posExpr;
-        const dirPart = posExpr ? `, sunDir: ${posExpr}` : '';
-        const rep = `{ sunColor: ${color}, sunIntensity: ${intensity}${dirPart} }`;
+        let lightInfo = null;
+        for (const l of lightVarNodes.values()) if (l.newNode === node) lightInfo = l;
+        const fields = [`sunColor: ${color}`, `sunIntensity: ${intensity}`];
+        if (lightInfo?.posExpr) fields.push(`sunDir: ${lightInfo.posExpr}`);
+        if (lightInfo?.shadowAutoUpdate !== null && lightInfo?.shadowAutoUpdate !== undefined) {
+          fields.push(`shadowAutoUpdate: ${lightInfo.shadowAutoUpdate}`);
+        }
+        if (lightInfo?.shadowNormalBias !== null && lightInfo?.shadowNormalBias !== undefined) {
+          fields.push(`shadowNormalBias: ${lightInfo.shadowNormalBias}`);
+        }
+        if (lightInfo?.shadowBounds) {
+          const sbParts = [];
+          for (const k of ['left', 'right', 'bottom', 'top', 'near', 'far']) {
+            if (lightInfo.shadowBounds[k] != null) sbParts.push(`${k}: ${lightInfo.shadowBounds[k]}`);
+          }
+          if (sbParts.length > 0) fields.push(`shadowBounds: { ${sbParts.join(', ')} }`);
+        }
+        const rep = `{ ${fields.join(', ')} }`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'DirectionalLight->env')) {
           stats.lightsLowered++;
           return;
@@ -1293,6 +1423,8 @@ export function lowerGeomMat(ctx) {
         }
       }
       if (ctor === 'WebGLRenderTarget' || ctor === 'RenderTarget' || ctor === 'WebGLCubeRenderTarget' || ctor === 'CubeRenderTarget') {
+        const spanKey = `${node.getStart(sourceFile)}:${node.getEnd()}`;
+        if (ctx.liftedRtSpans?.has(spanKey)) return;
         const rep = lowerRenderTargetExpr(node, ctor, ctx, bindings, localTypes);
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `${ctor}->tier3Descriptor`)) {
           stats.renderTargetsLowered++;

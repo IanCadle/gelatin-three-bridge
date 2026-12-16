@@ -766,6 +766,7 @@ export function parseConvertArgs(argv) {
     outDir: null,
     dryRun: false,
     emitIr: false,
+    solvePlan: false,
     strictPure: false,
     json: false,
     backup: true,
@@ -778,6 +779,7 @@ export function parseConvertArgs(argv) {
     if (a === '-h' || a === '--help') opts.help = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--emit-ir') opts.emitIr = true;
+    else if (a === '--solve-plan') opts.solvePlan = true;
     else if (a === '--strict-pure') opts.strictPure = true;
     else if (a === '--json') opts.json = true;
     else if (a === '--no-backup') opts.backup = false;
@@ -796,7 +798,7 @@ async function main() {
   const opts = parseConvertArgs(process.argv.slice(2));
   if (opts.help || !opts.targetDir) {
     console.log([
-      `Usage: gelatin-convert <target-dir> [--mode drop-in|migrate] [--out <dir>] [--emit-ir] [--strict-pure] [--dry-run] [--json] [--no-backup] [--bridge-url <url>]`,
+      `Usage: gelatin-convert <target-dir> [--mode drop-in|migrate] [--out <dir>] [--emit-ir] [--solve-plan] [--strict-pure] [--dry-run] [--json] [--no-backup] [--bridge-url <url>]`,
       ``,
       `Modes:`,
       `  --mode drop-in    (default; alias: --mode alias) Zero-edit runtime bridge via Vite plugin or HTML importmap.`,
@@ -805,6 +807,7 @@ async function main() {
       `Migrate Options:`,
       `  --out <dir>       Write the pure native @gelatin/engine output repository to <dir>.`,
       `  --emit-ir         Emit validated gelatin-migrate.ir.json (Pass-DAG + Tier-3 work items).`,
+      `  --solve-plan      Emit deterministic machine-checkable per-task verification contracts (gelatin-solve-plan.json).`,
       `  --strict-pure     Exit with code 1 if Gate 0 static native purity fails or Tier-3 markers remain.`,
       `  --dry-run         Analyze, lower, and preview Gate 0 / IR results without modifying disk.`,
     ].join('\n'));
@@ -816,11 +819,12 @@ async function main() {
     : (opts.mode === 'idiomatic' ? 'migrate' : opts.mode);
 
   if (effectiveMode === 'migrate') {
-    const { migrateThreeRepo, formatMigrationReport } = await import('../src/migrate/index.mjs');
+    const { migrateThreeRepo, formatMigrationReport, formatSolverPlan } = await import('../src/migrate/index.mjs');
     const result = await migrateThreeRepo(opts.targetDir, {
       outDir: opts.outDir,
       dryRun: opts.dryRun,
       emitIr: opts.emitIr,
+      solvePlan: opts.solvePlan,
       strictPure: opts.strictPure,
       ...(opts.gelatinVersion ? { gelatinVersion: opts.gelatinVersion } : {}),
     });
@@ -837,11 +841,15 @@ async function main() {
         emittedWgslFiles: Object.keys(result.emittedFiles),
         writtenFiles: result.writtenFiles,
         ir: result.ir,
+        ...(opts.solvePlan ? { solverPlan: result.solverPlan } : {}),
         purityReport: result.purityReport,
       };
       console.log(JSON.stringify(compact, null, 2));
     } else {
       console.log(formatMigrationReport(result));
+      if (opts.solvePlan) {
+        console.log(`\n${formatSolverPlan(result.solverPlan)}`);
+      }
       if (opts.emitIr && opts.dryRun) {
         console.log(`\n--- gelatin-migrate.ir.json (dry-run preview) ---`);
         console.log(result.irJson);

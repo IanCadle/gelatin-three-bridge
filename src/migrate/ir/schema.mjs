@@ -13,6 +13,12 @@ export const WORK_ITEM_CATEGORIES = Object.freeze([
   'unclassified_tier3',
 ]);
 
+export const WORK_ITEM_SCOPES = Object.freeze([
+  'runtime',
+  'test',
+  'build',
+]);
+
 export const PASS_DAG_STATUSES = Object.freeze([
   'lifted_tier1',
   'lifted_tier2',
@@ -25,7 +31,23 @@ export const TODO_MARKER_PREFIX = 'TODO_GELATIN_MIGRATE';
 export const BLOCKING_MARKER_RE = /^TODO_GELATIN_MIGRATE\(([A-Za-z0-9._-]+)\)$/;
 
 const VALID_CATEGORY_SET = new Set(WORK_ITEM_CATEGORIES);
+const VALID_SCOPE_SET = new Set(WORK_ITEM_SCOPES);
 const VALID_PASS_STATUS_SET = new Set(PASS_DAG_STATUSES);
+
+/** Infer whether a work item belongs to app `runtime`, `test` harness, or `build`/packaging scripts. */
+export function inferWorkItemScope(files = [], id = '') {
+  const cleanId = String(id ?? '');
+  if (/^MIG-(?:BUILD-SCRIPT|PREBUILT-HTML)-/i.test(cleanId)) return 'build';
+  const list = Array.isArray(files) ? files.map(normalizePosixPath).filter(Boolean) : [];
+  if (list.length === 0) return 'runtime';
+  const isTest = (f) => /(?:^|\/)(?:test|tests|__tests__|experiments)\//i.test(f) || /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(f);
+  const isBuild = (f) =>
+    /(?:^|\/)scripts\//i.test(f) ||
+    /(?:^|\/)(?:standalone\.js|vite\.config\.[cm]?[jt]s|package\.json|index\.html)$/i.test(f);
+  if (list.every(isTest)) return 'test';
+  if (list.every(isBuild)) return 'build';
+  return 'runtime';
+}
 
 function normalizePosixPath(p) {
   return String(p || '').replaceAll('\\', '/').replace(/^\.\//, '').trim();
@@ -78,8 +100,13 @@ export function createWorkItem(input = {}) {
     ? String(input.blockingGate0Marker).trim()
     : (id && /^[A-Za-z0-9._-]+$/.test(id) ? formatBlockingMarker(id) : '');
 
+  const scope = input.scope != null && VALID_SCOPE_SET.has(String(input.scope).trim())
+    ? String(input.scope).trim()
+    : inferWorkItemScope(files, id);
+
   const item = {
     id,
+    scope,
     category,
     files,
     legacyConstructs,
@@ -195,6 +222,9 @@ export function validateMigrateIr(ir) {
       } else {
         seenIds.add(w.id);
       }
+      if (w.scope !== undefined && !VALID_SCOPE_SET.has(w.scope)) {
+        errors.push(`${pfx}.scope "${w.scope}" is not in [${WORK_ITEM_SCOPES.join(', ')}]`);
+      }
       if (!VALID_CATEGORY_SET.has(w.category)) {
         errors.push(`${pfx}.category "${w.category}" is not in [${WORK_ITEM_CATEGORIES.join(', ')}]`);
       }
@@ -251,6 +281,9 @@ export function buildMigrateIr({
   const normalizedWorkItems = workItems.map(createWorkItem).sort((a, b) => a.id.localeCompare(b.id));
   const normalizedDag = framePassDag.map(createPassDagNode);
   const unresolvedWorkItems = normalizedWorkItems.filter((w) => !w.resolved).length;
+  const runtimeWorkItems = normalizedWorkItems.filter((w) => w.scope === 'runtime').length;
+  const testWorkItems = normalizedWorkItems.filter((w) => w.scope === 'test').length;
+  const buildWorkItems = normalizedWorkItems.filter((w) => w.scope === 'build').length;
 
   const totalFiles = Number.isInteger(summary.totalFiles) ? summary.totalFiles : 0;
   const tier1AutoLoweredFiles = Number.isInteger(summary.tier1AutoLoweredFiles) ? summary.tier1AutoLoweredFiles : 0;
@@ -269,6 +302,9 @@ export function buildMigrateIr({
       tier2ShaderPassLiftedFiles,
       tier3GuidedWorkItems,
       unresolvedWorkItems,
+      runtimeWorkItems,
+      testWorkItems,
+      buildWorkItems,
     },
     framePassDag: normalizedDag,
     workItems: normalizedWorkItems,

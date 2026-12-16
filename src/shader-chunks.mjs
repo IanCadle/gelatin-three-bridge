@@ -13,6 +13,10 @@ export const ShaderChunk = {
 struct IncidentLight { vec3 color; vec3 direction; bool visible; };
 struct ReflectedLight { vec3 directDiffuse; vec3 directSpecular; vec3 indirectDiffuse; vec3 indirectSpecular; };
 struct GeometricContext { vec3 position; vec3 normal; vec3 viewDir; };
+vec4 sRGBTransferOETF( vec4 value ) {
+  vec3 c = max( value.rgb, vec3( 0.0 ) );
+  return vec4( mix( pow( c, vec3( 0.41666 ) ) * 1.055 - vec3( 0.055 ), c * 12.92, vec3( lessThanEqual( c, vec3( 0.0031308 ) ) ) ), value.a );
+}
 `,
   uv_pars_vertex: `#ifdef USE_UV\nvarying vec2 vUv;\n#endif`,
   uv_vertex: `#ifdef USE_UV\nvUv = uv;\n#endif`,
@@ -33,13 +37,53 @@ varying vec2 vUv;
   color_fragment: `#if defined( USE_COLOR ) || defined( USE_COLOR_ALPHA ) || defined( USE_INSTANCING_COLOR )\ndiffuseColor *= vColor;\n#endif`,
   beginnormal_vertex: `vec3 objectNormal = vec3( normal );`,
   morphnormal_vertex: ``,
-  skinbase_vertex: ``,
-  skinnormal_vertex: ``,
+  morphtarget_pars_vertex: ``,
+  skinning_pars_vertex: `#ifdef USE_SKINNING
+uniform mat4 bindMatrix;
+uniform mat4 bindMatrixInverse;
+uniform highp sampler2D boneTexture;
+attribute vec4 skinIndex;
+attribute vec4 skinWeight;
+mat4 getBoneMatrix( float i ) {
+  int size = textureSize( boneTexture, 0 ).x;
+  int j = int( i ) * 4;
+  int x = j % size;
+  int y = j / size;
+  vec4 v1 = texelFetch( boneTexture, ivec2( x, y ), 0 );
+  vec4 v2 = texelFetch( boneTexture, ivec2( x + 1, y ), 0 );
+  vec4 v3 = texelFetch( boneTexture, ivec2( x + 2, y ), 0 );
+  vec4 v4 = texelFetch( boneTexture, ivec2( x + 3, y ), 0 );
+  return mat4( v1, v2, v3, v4 );
+}
+#endif`,
+  skinbase_vertex: `#ifdef USE_SKINNING
+mat4 boneMatX = getBoneMatrix( skinIndex.x );
+mat4 boneMatY = getBoneMatrix( skinIndex.y );
+mat4 boneMatZ = getBoneMatrix( skinIndex.z );
+mat4 boneMatW = getBoneMatrix( skinIndex.w );
+#endif`,
+  skinnormal_vertex: `#ifdef USE_SKINNING
+mat4 skinMatrix = mat4( 0.0 );
+skinMatrix += skinWeight.x * boneMatX;
+skinMatrix += skinWeight.y * boneMatY;
+skinMatrix += skinWeight.z * boneMatZ;
+skinMatrix += skinWeight.w * boneMatW;
+skinMatrix = bindMatrixInverse * skinMatrix * bindMatrix;
+objectNormal = vec4( skinMatrix * vec4( objectNormal, 0.0 ) ).xyz;
+#endif`,
   defaultnormal_vertex: `vec3 transformedNormal = objectNormal;\n#ifdef USE_INSTANCING\nmat3 im = mat3( instanceMatrix );\ntransformedNormal /= vec3( dot( im[0], im[0] ), dot( im[1], im[1] ), dot( im[2], im[2] ) );\ntransformedNormal = im * transformedNormal;\n#endif\ntransformedNormal = normalMatrix * transformedNormal;`,
   normal_vertex: `vNormal = normalize( transformedNormal );`,
   begin_vertex: `vec3 transformed = vec3( position );`,
   morphtarget_vertex: ``,
-  skinning_vertex: ``,
+  skinning_vertex: `#ifdef USE_SKINNING
+vec4 skinVertex = bindMatrix * vec4( transformed, 1.0 );
+vec4 skinned = vec4( 0.0 );
+skinned += boneMatX * skinVertex * skinWeight.x;
+skinned += boneMatY * skinVertex * skinWeight.y;
+skinned += boneMatZ * skinVertex * skinWeight.z;
+skinned += boneMatW * skinVertex * skinWeight.w;
+transformed = ( bindMatrixInverse * skinned ).xyz;
+#endif`,
   project_vertex: `vec4 mvPosition = vec4( transformed, 1.0 );\n#ifdef USE_INSTANCING\nmvPosition = instanceMatrix * mvPosition;\n#endif\nmvPosition = modelViewMatrix * mvPosition;\ngl_Position = projectionMatrix * mvPosition;`,
   worldpos_vertex: `vec4 worldPosition = vec4( transformed, 1.0 );\n#ifdef USE_INSTANCING\nworldPosition = instanceMatrix * worldPosition;\n#endif\nworldPosition = modelMatrix * worldPosition;`,
   clipping_planes_pars_vertex: ``,
@@ -287,6 +331,8 @@ varying vec3 vViewPosition;
 #include <uv_pars_vertex>
 #include <color_pars_vertex>
 #include <normal_pars_vertex>
+#include <morphtarget_pars_vertex>
+#include <skinning_pars_vertex>
 #include <shadowmap_pars_vertex>
 #include <fog_pars_vertex>
 #include <clipping_planes_pars_vertex>
@@ -383,11 +429,16 @@ void main() {
 #include <common>
 #include <uv_pars_vertex>
 #include <color_pars_vertex>
+#include <morphtarget_pars_vertex>
+#include <skinning_pars_vertex>
 #include <fog_pars_vertex>
 void main() {
   #include <uv_vertex>
   #include <color_vertex>
+  #include <skinbase_vertex>
   #include <begin_vertex>
+  #include <morphtarget_vertex>
+  #include <skinning_vertex>
   #include <project_vertex>
   #include <worldpos_vertex>
   #include <fog_vertex>
@@ -422,9 +473,14 @@ void main() {
   depth_vert: `
 #include <common>
 #include <uv_pars_vertex>
+#include <morphtarget_pars_vertex>
+#include <skinning_pars_vertex>
 void main() {
   #include <uv_vertex>
+  #include <skinbase_vertex>
   #include <begin_vertex>
+  #include <morphtarget_vertex>
+  #include <skinning_vertex>
   #include <project_vertex>
   #include <worldpos_vertex>
 }
@@ -448,6 +504,8 @@ void main() {
 `,
   shadow_vert: `
 #include <common>
+#include <morphtarget_pars_vertex>
+#include <skinning_pars_vertex>
 #include <shadowmap_pars_vertex>
 #include <fog_pars_vertex>
 void main() {

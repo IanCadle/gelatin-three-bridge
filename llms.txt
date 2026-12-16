@@ -1,0 +1,96 @@
+# @gelatin/three-bridge — AI Agent Migration Playbook (`llms.txt`)
+
+Dual-mode **Three.js r187 / R3F / Drei → `@gelatin/engine` WebGPU** conversion toolkit for AI coding agents (Claude, Codex, Gemini, Cursor) and CI pipelines.
+Also read `@gelatin/engine/llms.txt` for the full native Gelatin API surface.
+
+---
+
+## 1. Decision Matrix: `--mode drop-in` vs `--mode migrate`
+
+| Goal | Command | Upstream `src/*` Edits | Runtime Dependencies | Performance & Bundle | Best For |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **Instant WebGPU & Native Vulkan/DX12** | `gelatin-convert --mode drop-in <repo>` | **0** | `@gelatin/three-bridge` + `@gelatin/engine` | Fast-path PBR + Naga GLSL→WGSL / TSL bridge | Immediate zero-edit drop-in, rapid evaluation, or apps with heavy unmodified Three.js shader graphs |
+| **100% Pure Native `@gelatin/engine`** | `gelatin-convert --mode migrate --emit-ir --solve-plan --out <out> <repo>` | Rewritten cleanly into `<out>` | **`@gelatin/engine` ONLY** (`0` `three`, `0` bridge, `0` `@react-three/*`) | **Maximum GPU/CPU speed, smallest Brotli bundle, zero Naga/shim overhead** | Production migrations, long-term ownership, full Gelatin WebGPU / Huge Worlds / Compute / CLOD features |
+
+---
+
+## 2. Honest Automation Scope (`--mode migrate`)
+
+The deterministic TypeScript-TypeChecker compiler automatically lowers **~95–99% of standard Three.js, React Three Fiber, Drei, and ecosystem apps** with **0 KB runtime overhead**:
+
+- **Core Three.js:** `Scene`, `WebGLRenderer`/`WebGPURenderer` → `mountViewer`, `PerspectiveCamera`/`OrthographicCamera` (`fov` deg → `fovY` rad), `OrbitControls`, `Vector2/3/4`/`Matrix4`/`Quaternion`/`Euler`/`Color` (exact sRGB↔linear), built-in geometries & zero-copy `BufferGeometry` → `raw(...)`, PBR/Basic/Shadow materials (`shadowCatcher: true`), Clustered Forward+ lights, **static sun shadows (`light.shadow.autoUpdate = false` + ortho `light.shadow.camera.*` → `environment: { shadowAutoUpdate: false, shadowBounds }` + `light.shadow.needsUpdate = true` → `viewer.invalidateSunShadow()`)**, `InstancedMesh` → `CompactScatter` (`updateScatter`), `GLTFLoader`/`AnimationMixer`/`Raycaster` (BVH).
+- **React Three Fiber & Drei (`@react-three/fiber`, `@react-three/drei`, `@react-three/postprocessing`, `@react-three/rapier`):** `<Canvas>`, `useFrame`, `useThree`, `useLoader`, `<mesh>`, `<group>`, `<instancedMesh>`, `<ambientLight>`/`<directionalLight>`/`<pointLight>`/`<spotLight>`, geometries & materials, `<OrbitControls>`, `<Environment>`, `<Sky>`, `<ContactShadows>`, `<Html>`, `<Text>`, `<Instances>`, `useGLTF`, `useTexture`, `<PerspectiveCamera>`, `<MeshReflectorMaterial>`, `<Sparkles>`, `<Physics>`/`<RigidBody>` → idiomatic `@gelatin/engine/react` (`createGelatinReact(React)` → `<GelatinCanvas>` / `useGelatinViewer`).
+- **Common Ecosystem Addons:** `postprocessing` (`EffectComposer`, `BloomEffect`, `SSAOEffect`/`N8AOPostPass`, `ToneMappingEffect`, `VignetteEffect`, `ChromaticAberrationEffect`, `DepthOfFieldEffect`) folded into `mountViewer` / `<GelatinCanvas>` native HDR post-FX; `CanvasTexture`/`VideoTexture` → native `{ source, width, height }` + `viewer.setTexture`/`uploadTexture`; `Points`/`Sprite`/`Line2` → `createParticleSystem` / billboard `plane` / `viewer.drawLines`; `AudioListener`/`PositionalAudio` → `createSpatialAudio` (Web Audio `AudioContext` + `PannerNode` synced to `viewer.getCamera()`); `CSS2DRenderer`/`CSS3DRenderer`/`troika-three-text` → projected DOM overlay (`viewer.project()`) / canvas plane; `cannon-es` → `@gelatin/engine/sim#createPhysicsWorld`.
+- **Tier-2 Shaders & Render Targets:** Standard `three/tsl` node graphs → `defineMaterial()`; GLSL shaders (up to **16 samplers**) → AOT Rust `naga 31.0.1` `.wgsl.mjs` (`0` runtime Naga); single-attachment 2D RTs & readbacks → `viewer.renderToTexture` / `createReadbackRing`; standard `test/**` `gl.readPixels` harnesses → `renderSoftware`.
+- **Honest Tier-3 Boundary (final 1–5%):** Complex bespoke multi-pass shaders, custom `PhysicalLightingModel` subclasses, unmatched MRT/cube RTs, raw GPU buffer-patching tests, and `WebXR` sessions are **never silently dropped** — the CLI emits exact `TODO_GELATIN_MIGRATE(<ID>)` markers, `gelatin-migrate.ir.json`, and `gelatin-solve-plan.json` that hard-fail Gate 0 until natively implemented.
+
+---
+
+## 3. Exact 4-Step Agent Gap-Filling Loop
+
+Follow these 4 steps strictly when finishing any remaining `TODO_GELATIN_MIGRATE` work items:
+
+### Step 1 — Inspect the Machine-Verifiable Contract
+1. Run:
+   ```bash
+   npx gelatin-convert --mode migrate --emit-ir --solve-plan --out ./native-app ./three-app
+   ```
+2. Read three files before editing a single line of code:
+   - `native-app/gelatin-migrate.ir.json` (exact `workItems[]`, `framePassDag[]`, `legacyConstructs`, `extractedUniforms`, `invariants`)
+   - `native-app/gelatin-solve-plan.json` (ordered dependency-safe task contract split by `scope`: solve `runtime` first, then `build`, then `test`)
+   - `@gelatin/engine/llms.txt` (exact Gelatin API signatures and types)
+
+### Step 2 — Implement Remaining Items Natively (NEVER Fake Mini-Shims!)
+Use `@gelatin/engine`'s real native primitives:
+- **Custom procedural/node materials:** `defineMaterial(fn, opts)` from `@gelatin/engine/field` (compiles once to WGSL/GLSL/CPU; pass dynamic values via `uniform()` + `viewer.setUniform()`).
+- **Custom GPU compute / simulation / multi-pass post-FX:** `defineComputeGraph(...)` from `@gelatin/engine/compute`, `viewer.addComputePass({ id, stage, wgsl, ... })`, and `viewer.addRenderPass({ id, stage, ... })` (share `viewer.renderer.device` directly, zero extra `GPUDevice`).
+- **Async GPU→CPU readbacks:** `createReadbackRing(device, byteSize, { slots: 3 })` from `@gelatin/engine/compute` (zero-stall ring; never block the frame loop with `await mapAsync`).
+- **Dynamic 2D/3D/Cube/BC GPU textures:** `uploadTexture(device, desc)` from `@gelatin/engine/compute` or `viewer.setTexture(id, slot, source)` / `viewer.setMaterialTextures(id, viewsMap)`.
+- **Static baked sun shadows:** `environment: { shadowAutoUpdate: false, shadowBounds: { left, right, bottom, top, near, far } }` + call `viewer.invalidateSunShadow()` only when sun direction or static shadow-casting geometry changes.
+- **Offscreen captures / sprites / probes:** `viewer.renderToTexture(camera, { width, height, texture })` or a dedicated offscreen WGSL render pass on `viewer.renderer.device`.
+- **Lines, particles, audio, overlays, physics:** `viewer.drawLines(...)`, `createParticleSystem(...)`, `createSpatialAudio(...)`, `viewer.project(...)`, `createPhysicsWorld(...)` / `createSpatialWorld(...)`.
+
+**STRICTLY FORBIDDEN (hard-failed by Gate 0):**
+- Never write disguised Three.js mini-shims (`class Vector3`, `class Mesh`, `class WebGLRenderer`, `class ShaderMaterial`, `isMesh: true`, `isVector3: true`, `onBeforeCompile`).
+- Never leave `#version 300 es`, `#include <begin_vertex>`, `gelatin_glsl_bridge`, `three`, `@types/three`, `@gelatin/three-bridge`, `@react-three/*`, or `postprocessing` in source, `package.json`, `dist/`, or helper scripts (`*.py`, `*.sh`, `scripts/*.js`).
+- Never delete features or stub buttons/panels to silence errors — restore full behavior at the root cause.
+
+### Step 3 — Verify Gate 0 Purity + Typecheck + Build + Unit Tests
+1. Remove each resolved `TODO_GELATIN_MIGRATE(<ID>)` marker in code and mark `"resolved": true` in `gelatin-migrate.ir.json` (or remove the IR once all items are complete).
+2. Run static Gate 0 Purity (AST + **Cross-Module TypeChecker API Contract Verifier** + **Embedded-Script Scanner** + `package.json`/lockfile + `dist/` + IR):
+   ```bash
+   node -e "import { lintNativePurity } from '@gelatin/three-bridge/src/migrate/ir/purity-linter.mjs'; const r = await lintNativePurity('./native-app', { requireDist: true }); console.log(JSON.stringify(r, null, 2)); if (!r.pass) process.exit(1);"
+   ```
+3. Run project typecheck (`npx tsc --noEmit`), production build (`npm run build`), and all unit tests (`npm test`) — require **0 errors, 0 contract mismatches, 100% pass**.
+
+### Step 4 — Verify Live Behavioral UI Journeys + Visual Parity + GPU-Fenced ABBA Speed
+Run the 7-Gate verifier against the live reference (stock Three.js) and migrated native Gelatin app:
+```bash
+npx gelatin-verify-convert \
+  --verify-mode migrate \
+  --cand-repo ./native-app \
+  --ref-url http://127.0.0.1:4173 \
+  --cand-url http://127.0.0.1:4174 \
+  --out ./verify-out
+```
+Confirm ALL 7 gates + Behavioral UI Journeys pass:
+- **Gate 0 (Native Purity):** `0` forbidden imports/shims/markers, `0` cross-module API contract errors, `0` embedded-script `three` leaks, `window.THREE === undefined`.
+- **Gate B (Native Telemetry):** `backend === 'webgpu'`, `glslBridge === 0`, `tslShim === 0`, pass/draw-call counts within budget.
+- **Gate 1–3 (Provenance, Lockstep Boot, Visual + Structural Parity):** MS-SSIM, median ΔE, tile P5 SSIM, edge IoU, `0` console/page/WebGPU errors.
+- **Gate 4 + Behavioral UI Journeys (`evaluateBehavioralJourneys`):** Exercise every interactive workflow/panel/export — verify non-blank preview pixels (`visibleAlphaFraction`, `rgbStdDev`, `uniqueColorBuckets`), measurable post-interaction pixel deltas (`changedFraction`, `meanAbsDelta`), structurally valid non-empty/non-blank exports (PNG/GLB/ZIP/JSON/OBJ), and `0` swallowed UI banner errors.
+- **Gate 5 (GPU-Fenced ABBA Performance, Hygiene & Bundle):** `0` per-frame `createBindGroup`/`createTexture`/`createBuffer` allocations, fast GPU-fenced frame time, clean Brotli bundle size.
+
+---
+
+## 4. Top 10 Pitfalls to Avoid
+
+1. **sRGB vs Linear `Color`:** String colors (`'#d4a24c'`, `'tomato'`) and `0xRRGGBB` integers are sRGB; numeric arrays (`[r, g, b]`) and `{ r, g, b }` are **linear light**! Passing un-linearized sRGB `[0..1]` arrays washes out albedo and lighting — always use `parseColorLinear('#hex')` or `srgbToLinear(c)`.
+2. **Reversed-Z Depth `[1, 0]`:** Gelatin WebGPU uses **Reversed-Z** (`near = 1.0`, `far = 0.0`, `depthCompare: 'greater-equal'`, clear `0.0`), NOT OpenGL `[-1, 1]` or forward `[0, 1]`. Invert depth comparisons and linearization math when porting custom shaders.
+3. **Top-Left Texture UV (`v = 0` at top):** WebGPU textures place `v = 0` at the top row (opposite WebGL `flipY: true`). Gelatin meshes already orient UVs upright (`v = 0` top); only flip `1.0 - uv.y` inside custom WGSL shaders that sample legacy bottom-left UV buffers or render targets.
+4. **`fov` Degrees → Radians:** Three.js `PerspectiveCamera.fov` is in **degrees** (`45`), whereas Gelatin `CameraState.fovY` is in **radians** (`45 * Math.PI / 180`). Pass `fovDeg: 45` in `CameraPose` / `setCamera` / `<GelatinCanvas camera={{ fovDeg: 45 }}>` to avoid an ultra-wide distorted frustum.
+5. **Euler Order `'XYZ'` vs `'YXZ'`:** Three.js `Object3D.rotation` defaults to `'XYZ'`; Gelatin `rot: [rx, ry, rz]` uses `'YXZ'`. Single-axis rotations match identically, but for any multi-axis rotation convert to a unit quaternion `quat: [x, y, z, w]` using `'XYZ'` order.
+6. **Static Sun Shadows (`shadowAutoUpdate: false`):** Dropping `light.shadow.autoUpdate = false` causes Gelatin to re-render the shadow map every camera move, wasting GPU frame time. Always lower to `environment: { shadowAutoUpdate: false, shadowBounds: { left, right, bottom, top, near, far } }` and call `viewer.invalidateSunShadow()` only on scene/sun changes.
+7. **Zero Per-Frame `createBindGroup` / `createBuffer` / `createTexture`:** Creating bind groups or buffers inside `onTick` / `render()` triggers GC stalls and fails Gate 5 Allocation Hygiene. Pre-allocate persistent GPU buffers and cache bind groups by resource generation; update uniforms exclusively via `device.queue.writeBuffer(...)`.
+8. **Frame-Keyed Async `ReadbackRing` (No Sync Stalls):** Never call synchronous GPU readbacks or `await buffer.mapAsync(...)` inside the render loop. Use `@gelatin/engine/compute#createReadbackRing(device, byteSize, { slots: 3 })` and check `ring.latest().frame` / `generation` asynchronously.
+9. **Cross-Module API Contract Parity (No Silent Broken Wiring):** When rewriting modules from Three.js classes to plain functions/objects, preserve every exported factory signature (`openSprites(...)`, `robloxPanel(...)`), handle method (`clear`/`invalidate`/`push`/`enter`/`exit`), and eliminate leftover `.toArray()` / `.multiplyScalar()` calls on arrays/TypedArrays. Gate 0's Cross-Module Contract Checker catches these statically.
+10. **Double Atmosphere/Post-FX & Leaked Scripts:** If your app brings its own custom sky, fog, GI probes, or filmic tone curve via `addRenderPass`/`addComputePass`, set `preset: 'studio', softboxes: [], fogDensity: 0, bloomStrength: 0` so Gelatin's outdoor preset does not double-light or double-tonemap. Also purge `three` from helper scripts (`scripts/*.py`, `scripts/release.js`), `vite.config.*` `manualChunks`, and prebuilt standalone `.html` files.

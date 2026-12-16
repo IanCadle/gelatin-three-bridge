@@ -20,6 +20,8 @@ import {
   lintSourceTextAsync,
   lintDependencies,
   lintDistBundles,
+  lintEmbeddedScripts,
+  lintCrossModuleContractsAsync,
   measureDirBrotliBytes,
   lintNativePurity,
 } from '../../src/migrate/ir/purity-linter.mjs';
@@ -771,6 +773,130 @@ describe('Wave M2-A — Gate 3 Dual-Oracle (native-cinema vs parity-1to1)', () =
       assert.equal(g5.candEntryBrotliBytes, stats.entryBrotliBytes);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('28. Wave A1 P0 Gate 0 Cross-Module Contract Verifier rejects non-callable factory objects, missing cross-module methods, and unlowered Three.js tuple methods', async () => {
+    const brokenRepo = makeTempRepo({
+      'package.json': { name: 'broken-contracts', type: 'module', dependencies: { '@gelatin/engine': '^1.4.0' } },
+      'editor/sprites/panel.js': `
+        export function spritePanel(host) {
+          return { open() { return host; }, close() {} };
+        }
+      `,
+      'editor/forest/navigation.js': `
+        export function start() { return true; }
+      `,
+      'editor/rig-view.js': `
+        export function rigView(host) {
+          return { show(rig) { return [host, rig]; }, resize() {}, dispose() {} };
+        }
+      `,
+      'editor/shader/preview.js': `
+        export function createPreview() {
+          return { update() {}, resize() {}, dispose() {} };
+        }
+      `,
+      'editor/app.js': `
+        import { spritePanel } from './sprites/panel.js';
+        import * as navigation from './forest/navigation.js';
+        import { rigView } from './rig-view.js';
+        import { createPreview } from './shader/preview.js';
+
+        export function boot(host) {
+          const openSprites = spritePanel(host);
+          openSprites();
+          navigation.enter();
+          const rv = rigView(host);
+          rv.clear();
+          rv.invalidate();
+          rv.push();
+          const preview = createPreview();
+          preview.illuminate();
+          preview.compare();
+          preview.show();
+        }
+      `,
+      'test/sprites.test.js': `
+        export function checkVec() {
+          const v = [1, 2, 3];
+          return v.toArray();
+        }
+      `,
+    });
+
+    const cleanRepo = makeTempRepo({
+      'package.json': { name: 'clean-contracts', type: 'module', dependencies: { '@gelatin/engine': '^1.4.0' } },
+      'src/panel.js': `
+        export function spritePanel(host) {
+          return { open() { return host; }, close() {} };
+        }
+      `,
+      'src/app.js': `
+        import { spritePanel } from './panel.js';
+        export function boot(host) {
+          const panel = spritePanel(host);
+          panel.open();
+          if (panel.optionalExtra) return panel.optionalExtra;
+          return panel.close();
+        }
+      `,
+    });
+
+    try {
+      const broken = await lintNativePurity(brokenRepo);
+      assert.equal(broken.pass, false, 'Broken cross-module contracts must HARD-FAIL Gate 0');
+      assert.ok((broken.byRule['contract-not-callable'] ?? 0) >= 1, `expected contract-not-callable: ${JSON.stringify(broken.byRule)}`);
+      assert.ok((broken.byRule['contract-missing-member'] ?? 0) >= 7, `expected >=7 missing member errors (navigation.enter, rigView.clear/invalidate/push, preview.illuminate/compare/show), got ${JSON.stringify(broken.byRule)}`);
+      assert.ok((broken.byRule['contract-unlowered-three-method'] ?? 0) >= 1, `expected contract-unlowered-three-method for v.toArray(): ${JSON.stringify(broken.byRule)}`);
+
+      const contractsDirect = await lintCrossModuleContractsAsync(brokenRepo);
+      assert.ok(contractsDirect.violations.some((v) => v.message.includes('openSprites')));
+      assert.ok(contractsDirect.violations.some((v) => v.message.includes('navigation.enter')));
+      assert.ok(contractsDirect.violations.some((v) => v.message.includes('rv.clear')));
+      assert.ok(contractsDirect.violations.some((v) => v.message.includes('preview.illuminate')));
+      assert.ok(contractsDirect.violations.some((v) => v.message.includes('.toArray()')));
+
+      const clean = await lintNativePurity(cleanRepo);
+      assert.equal(clean.pass, true, `Clean multi-module repo must have 0 false positives: ${JSON.stringify(clean.violations)}`);
+    } finally {
+      fs.rmSync(brokenRepo, { recursive: true, force: true });
+      fs.rmSync(cleanRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('29. Wave A1 P0 Embedded-Script Purity rejects Python/shell Three.js imports, dead node_modules/three reads, and embedded JS template Three imports', async () => {
+    const dirtyScripts = makeTempRepo({
+      'package.json': { name: 'dirty-scripts', type: 'module', dependencies: { '@gelatin/engine': '^1.4.0' } },
+      'scripts/textures.py': `
+hdr_reader = """
+import {HDRLoader} from 'three/addons/loaders/HDRLoader.js'
+"""
+`,
+      'scripts/blender-bridge.js': `
+import { readFileSync } from 'node:fs';
+export const notices = ['LICENSE', 'node_modules/three/LICENSE'].map((p) => readFileSync(p, 'utf8'));
+`,
+      'test/webgpu-gpu.js': `
+export const clientCode = \`
+import * as T from 'three/webgpu'
+import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js'
+\`;
+`,
+    });
+
+    try {
+      const pyOnly = lintEmbeddedScripts(dirtyScripts);
+      assert.equal(pyOnly.scriptsScanned, 1);
+      assert.equal(pyOnly.violations.length, 1);
+      assert.equal(pyOnly.violations[0].rule, 'embedded-script-three-import');
+
+      const full = await lintNativePurity(dirtyScripts);
+      assert.equal(full.pass, false);
+      assert.equal(full.byRule['embedded-script-three-import'], 3, `expected Python + 2 embedded JS imports: ${JSON.stringify(full.violations)}`);
+      assert.equal(full.byRule['embedded-three-path-ref'], 1, `expected node_modules/three/LICENSE read: ${JSON.stringify(full.violations)}`);
+    } finally {
+      fs.rmSync(dirtyScripts, { recursive: true, force: true });
     }
   });
 });

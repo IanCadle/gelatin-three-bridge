@@ -1179,10 +1179,10 @@ export class WebGLRenderer {
     this.autoClearDepth = savedAutoD;
   }
 
-  readRenderTargetPixels(rt, x, y, width, height, buffer) {
+  readRenderTargetPixels(rt, x, y, width, height, buffer, activeCubeFaceIndex = 0, textureIndex = 0) {
     if (!buffer) return;
     if (this._customPassMgr) {
-      this._customPassMgr.readRenderTargetPixelsSyncFallback(rt, x, y, width, height, buffer, this._telemetry);
+      this._customPassMgr.readRenderTargetPixelsSyncFallback(rt, x, y, width, height, buffer, this._telemetry, activeCubeFaceIndex, textureIndex);
     } else if (rt?._cpuPixels && rt._cpuPixels.length >= buffer.length) {
       buffer.set(rt._cpuPixels.subarray(0, buffer.length));
     } else {
@@ -1401,7 +1401,7 @@ export class WebGLRenderer {
       obj.onBeforeRender?.(this, scene, camera, geom, mat, null);
 
       const topology = obj.isPoints ? 'point-list' : (obj.isLineSegments || obj.isLine) ? 'line-list' : 'triangle-list';
-      const fast = isFastPathMaterial(mat);
+      const fast = isFastPathMaterial(mat) && !(obj.isSkinnedMesh && obj.skeleton);
       const isInst = Boolean(obj.isInstancedMesh);
       const count = isInst ? obj.count : 1;
 

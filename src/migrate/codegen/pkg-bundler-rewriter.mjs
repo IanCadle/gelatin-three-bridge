@@ -14,6 +14,13 @@ const REMOVED_PACKAGES = new Set([
   'three-mesh-bvh',
   'three-stdlib',
   'three-bvh-csg',
+  '@react-three/fiber',
+  '@react-three/drei',
+  '@react-three/postprocessing',
+  '@react-three/rapier',
+  'troika-three-text',
+  'postprocessing',
+  'n8ao',
 ]);
 const DEP_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 const OVERRIDE_SECTIONS = ['overrides', 'resolutions'];
@@ -71,11 +78,13 @@ export function rewritePackageJson(pkgInput, opts = {}) {
   const added = [];
   let changed = false;
 
+  const extraRemoved = new Set(Array.isArray(opts.extraRemovedPackages) ? opts.extraRemovedPackages : []);
+
   for (const section of DEP_SECTIONS) {
     const map = pkg[section];
     if (!map || typeof map !== 'object') continue;
     for (const key of Object.keys(map)) {
-      if (isForbiddenThreePackage(key)) {
+      if (isForbiddenThreePackage(key) || extraRemoved.has(key)) {
         delete map[key];
         removed.push(`${section}.${key}`);
         changed = true;

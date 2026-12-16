@@ -174,6 +174,15 @@ export function classifyThreeModuleSpecifier(specifier) {
   }
   if (specifier.startsWith('three/src/')) return 'three-internal';
   if (specifier.startsWith('three/')) return 'three-subpath';
+  if (specifier === '@react-three/fiber' || specifier.startsWith('@react-three/fiber/')) return 'r3f';
+  if (specifier === '@react-three/drei' || specifier.startsWith('@react-three/drei/')) return 'r3f-drei';
+  if (specifier === '@react-three/postprocessing' || specifier.startsWith('@react-three/postprocessing/')) return 'r3f-postprocessing';
+  if (specifier === '@react-three/rapier' || specifier.startsWith('@react-three/rapier/')) return 'r3f-rapier';
+  if (specifier === 'postprocessing' || specifier.startsWith('postprocessing/') || specifier === 'n8ao' || specifier.startsWith('n8ao/')) {
+    return 'postprocessing';
+  }
+  if (specifier === 'troika-three-text' || specifier.startsWith('troika-three-text/')) return 'troika-three-text';
+  if (specifier === 'cannon-es' || specifier.startsWith('cannon-es/')) return 'cannon-es';
   return null;
 }
 

@@ -19,7 +19,9 @@ import {
   detectBuiltinGelatinTrait,
   liftGlslShadersAot,
   normalizeWgslForGelatin,
+  MAX_AOT_SAMPLERS,
 } from '../../src/migrate/lowerers/tier2-glsl-aot.mjs';
+import { validateSolverPlan, verifySolverTaskContract } from '../../src/migrate/ir/solver-contract.mjs';
 import { PatchSet } from '../../src/migrate/codegen/patch-emitter.mjs';
 import { migrateThreeRepo } from '../../src/migrate/index.mjs';
 import { validateMigrateIr } from '../../src/migrate/ir/schema.mjs';
@@ -751,7 +753,7 @@ let col = textureSample(tHdr, sHdr, vUv);
   assert.ok(res.wgsl.includes('Gelatin FrameUniforms'), res.wgsl);
 });
 
-test('24. tier2-glsl-aot routes >8-sampler PDE ShaderMaterial, getContext(), and readRenderTargetPixels to Tier-3 workItems', async () => {
+test('24. tier2-glsl-aot routes >16-sampler PDE ShaderMaterial, getContext(), and readRenderTargetPixels to Tier-3 workItems', async () => {
   const src = `
 import * as THREE from 'three';
 export function heavy(renderer: THREE.WebGLRenderer, rt: THREE.WebGLRenderTarget) {
@@ -759,13 +761,14 @@ export function heavy(renderer: THREE.WebGLRenderer, rt: THREE.WebGLRenderTarget
   renderer.readRenderTargetPixels(rt, 0, 0, 1, 1, new Uint8Array(4));
   const surface = new THREE.ShaderMaterial({
     uniforms: {
-      t0: { value: null }, t1: { value: null }, t2: { value: null },
-      t3: { value: null }, t4: { value: null }, t5: { value: null },
-      t6: { value: null }, t7: { value: null }, t8: { value: null },
-      t9: { value: null },
+      t0: { value: null }, t1: { value: null }, t2: { value: null }, t3: { value: null },
+      t4: { value: null }, t5: { value: null }, t6: { value: null }, t7: { value: null },
+      t8: { value: null }, t9: { value: null }, t10: { value: null }, t11: { value: null },
+      t12: { value: null }, t13: { value: null }, t14: { value: null }, t15: { value: null },
+      t16: { value: null },
     },
     vertexShader: 'void main(){gl_Position=vec4(0.);}',
-    fragmentShader: 'uniform sampler2D t0,t1,t2,t3,t4,t5,t6,t7,t8,t9; void main(){gl_FragColor=vec4(1.);}',
+    fragmentShader: 'uniform sampler2D t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11,t12,t13,t14,t15,t16; void main(){gl_FragColor=vec4(1.);}',
   });
   return { gl, surface };
 }
@@ -1016,8 +1019,8 @@ export const fxMat = new THREE.RawShaderMaterial({
 
     assert.deepEqual(
       result.ir.metadata.tier1LowerersActive,
-      ['lowerSceneMath', 'lowerGeomMat', 'lowerInstancing'],
-      'all 3 Tier-1 lowerers from M3-A must be active',
+      ['lowerR3fDrei', 'lowerEcosystem', 'lowerSceneMath', 'lowerGeomMat', 'lowerInstancing'],
+      'all 5 Tier-1 lowerers (R3F/Drei, Ecosystem, Scene/Math, Geom/Mat, Instancing) must be active',
     );
     assert.equal(validateMigrateIr(result.ir).valid, true);
     assert.equal(result.ir.workItems.length, 0);
@@ -1116,4 +1119,175 @@ test('35. Wave M4-Feedback-Ship: migrateThreeRepo flags CubeCamera PMREM bakes c
   assert.ok(cubeWork, `expected MIG-CUBE-PMREM work item, got ${JSON.stringify(res.ir.workItems)}`);
   assert.ok(cubeWork.legacyConstructs.some((c) => c.includes('2, 1.57, 8.4')), JSON.stringify(cubeWork.legacyConstructs));
   assert.ok(res.ir.framePassDag.some((n) => n.id.startsWith('cube_pmrem_')));
+});
+
+test('36. Wave A1 P1: tier2-rt-readback auto-lowers single-attachment RTs -> renderToTexture, readbacks -> createReadbackRing, and test harnesses -> renderSoftware while honestly escalating MRT count>1', async () => {
+  const res = await migrateThreeRepo(
+    {
+      repoName: 'rt-readback-app',
+      files: {
+        'src/capture.js': `
+          import * as T from 'three';
+          export async function captureFrame(renderer, scene, cam, w, h) {
+            const colorRT = new T.WebGLRenderTarget(w, h, { type: T.HalfFloatType, generateMipmaps: true });
+            colorRT.setSize(w * 2, h * 2);
+            renderer.setRenderTarget(colorRT);
+            renderer.render(scene, cam);
+            renderer.setRenderTarget(null);
+            const buf = new Uint8Array(w * h * 4);
+            await renderer.readRenderTargetPixelsAsync(colorRT, 0, 0, w, h, buf);
+            colorRT.dispose();
+            const gbuf = new T.WebGLRenderTarget(w, h, { count: 3 });
+            return { colorRT, buf, gbuf };
+          }
+        `,
+        'test/render.test.js': `
+          import * as T from 'three';
+          export function smoke(renderer) {
+            const gl = renderer.getContext();
+            const buf = new Uint8Array(16);
+            gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+            return gl.getError() === gl.NO_ERROR;
+          }
+        `,
+      },
+    },
+    { dryRun: true, emitIr: true },
+  );
+
+  const capOut = res.files.find((f) => f.file === 'src/capture.js').text;
+  assert.ok(capOut.includes("format: 'rgba16float', mipmaps: true, gpuTexture: true"), capOut);
+  assert.ok(capOut.includes('viewer.renderToTexture(cam,'), capOut);
+  assert.ok(capOut.includes("from '@gelatin/engine/compute'"), capOut);
+  assert.ok(capOut.includes('createReadbackRing'), capOut);
+  assert.ok(capOut.includes('Object.assign(colorRT, { width:'), capOut);
+  assert.ok(capOut.includes('colorRT.texture?.destroy?.()'), capOut);
+
+  const rtWis = res.ir.workItems.filter((w) => w.id.startsWith('MIG-RT-'));
+  const rbWis = res.ir.workItems.filter((w) => w.id.startsWith('MIG-RB-'));
+  const glWis = res.ir.workItems.filter((w) => w.id.startsWith('MIG-GL-'));
+  assert.equal(rtWis.length, 1, `expected only 3-MRT gbuf to escalate, got ${JSON.stringify(rtWis)}`);
+  assert.equal(rbWis.length, 0, `expected readRenderTargetPixelsAsync to auto-lower, got ${JSON.stringify(rbWis)}`);
+  assert.equal(glWis.length, 0, `expected test/render.test.js harness to auto-lower, got ${JSON.stringify(glWis)}`);
+});
+
+test('37. Wave A1-Ext: tier2-glsl-aot lifts up to 16 sampled textures, cross-file GLSL constants, and numeric .toFixed() templates via live Naga 31.0.1', async () => {
+  assert.equal(MAX_AOT_SAMPLERS, 16);
+  const res = await migrateThreeRepo(
+    {
+      repoName: 'aot-16-sampler-app',
+      files: {
+        'src/shared-glsl.js': `
+          export const COMMON_FN = 'vec3 tint(vec3 c) { return c * 0.5; }';
+        `,
+        'src/multi-tex.js': `
+          import * as THREE from 'three';
+          import { COMMON_FN } from './shared-glsl.js';
+          const SCALE = 12;
+          const VERT = \`
+            in vec3 position;
+            out vec2 vUv;
+            void main() {
+              vUv = position.xy * 0.5 + 0.5;
+              gl_Position = vec4(position.xy * \${(SCALE / 12).toFixed(1)}, 0.0, 1.0);
+            }
+          \`;
+          const FRAG = \`
+            precision highp float;
+            \${COMMON_FN}
+            in vec2 vUv;
+            uniform sampler2D t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11;
+            out vec4 fragColor;
+            void main() {
+              vec4 acc = texture(t0, vUv) + texture(t1, vUv) + texture(t2, vUv) + texture(t3, vUv)
+                       + texture(t4, vUv) + texture(t5, vUv) + texture(t6, vUv) + texture(t7, vUv)
+                       + texture(t8, vUv) + texture(t9, vUv) + texture(t10, vUv) + texture(t11, vUv);
+              fragColor = vec4(tint(acc.rgb), 1.0);
+            }
+          \`;
+          export const passMat = new THREE.RawShaderMaterial({
+            glslVersion: THREE.GLSL3,
+            vertexShader: VERT,
+            fragmentShader: FRAG,
+          });
+        `,
+      },
+    },
+    { dryRun: true, emitIr: true },
+  );
+
+  assert.equal(res.ir.workItems.length, 0, `12-sampler shader must AOT lift with 0 Tier-3 items: ${JSON.stringify(res.ir.workItems)}`);
+  const emittedKeys = Object.keys(res.emittedFiles);
+  assert.equal(emittedKeys.length, 1);
+  const wgslMod = res.emittedFiles[emittedKeys[0]];
+  assert.ok(wgslMod.includes('export const PASS_DESCRIPTOR ='), wgslMod);
+  assert.ok(wgslMod.includes('export const BIND_GROUP_ENTRIES ='), wgslMod);
+});
+
+test('38. Wave A1-Ext: IR scope tagging (runtime|test|build) + --solve-plan verification contract hook', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-solve-plan-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'solver-demo', type: 'module', dependencies: { three: '^0.187.0' } }));
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'custom.ts'), `import { PhysicalLightingModel } from 'three/webgpu';\nexport class MyModel extends PhysicalLightingModel {}\n`);
+    fs.writeFileSync(path.join(tmpDir, 'scripts', 'pack.js'), `import { readFileSync } from 'node:fs';\nexport const lic = readFileSync('node_modules/three/LICENSE', 'utf8');\n`);
+
+    const parsedArgs = parseConvertArgs([tmpDir, '--mode', 'migrate', '--dry-run', '--solve-plan', '--json']);
+    assert.equal(parsedArgs.solvePlan, true);
+
+    const cliOut = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, tmpDir, '--mode', 'migrate', '--dry-run', '--solve-plan', '--json'], { encoding: 'utf8' }),
+    );
+    assert.equal(validateMigrateIr(cliOut.ir).valid, true);
+    assert.equal(cliOut.ir.summary.runtimeWorkItems, 1);
+    assert.equal(cliOut.ir.summary.buildWorkItems, 1);
+    assert.equal(cliOut.ir.summary.testWorkItems, 0);
+
+    const plan = cliOut.solverPlan;
+    assert.equal(validateSolverPlan(plan).valid, true);
+    assert.equal(plan.summary.totalTasks, 2);
+    assert.equal(plan.summary.runtimeTasks, 1);
+    assert.equal(plan.summary.buildTasks, 1);
+    const runtimeTask = plan.tasks.find((t) => t.scope === 'runtime');
+    assert.equal(runtimeTask.verification.gate0Purity.checkContracts, true);
+    assert.equal(runtimeTask.verification.behavioralJourney.required, true);
+    assert.equal(runtimeTask.verification.visualOracle.required, true);
+
+    const failCheck = await verifySolverTaskContract(runtimeTask, tmpDir, { behavioralReport: { pass: true }, visualReport: { pass: true } });
+    assert.equal(failCheck.pass, false);
+
+    const solvedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-solved-'));
+    try {
+      fs.writeFileSync(path.join(solvedDir, 'package.json'), JSON.stringify({ name: 'solver-demo', type: 'module', dependencies: { '@gelatin/engine': '^1.4.0' } }));
+      fs.mkdirSync(path.join(solvedDir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(solvedDir, 'src', 'custom.ts'), `export const customMat = { color: [1, 1, 1], roughness: 0.4 };\n`);
+      const passCheck = await verifySolverTaskContract(runtimeTask, solvedDir, { behavioralReport: { pass: true }, visualReport: { pass: true } });
+      assert.equal(passCheck.pass, true, `Expected resolved task to pass: ${JSON.stringify(passCheck.failures)}`);
+    } finally {
+      fs.rmSync(solvedDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('39. Wave A1 + A1-Ext: Real 3-repo clean dry-run slashes 83 baseline tasks & 32 MIG-RT items cleanly', async (t) => {
+  const dirs = ['ProcThreeTree', 'tokyo-platform', 'Ultra-Water'].map((n) => [n, path.join(SCRATCH_UPSTREAM, n)]);
+  if (!dirs.every(([, d]) => fs.existsSync(d))) return t.skip('Upstream scratch repos not present');
+
+  let totalTasks = 0;
+  let totalRuntime = 0;
+  let totalMigRt = 0;
+  for (const [, dir] of dirs) {
+    const res = await migrateThreeRepo(dir, { dryRun: true, solvePlan: true });
+    assert.equal(validateMigrateIr(res.ir).valid, true);
+    assert.equal(validateSolverPlan(res.solverPlan).valid, true);
+    totalTasks += res.ir.workItems.length;
+    totalRuntime += res.ir.summary.runtimeWorkItems;
+    totalMigRt += res.ir.workItems.filter((w) => w.id.startsWith('MIG-RT-')).length;
+  }
+  assert.ok(totalMigRt <= 5, `Expected MIG-RT to drop from 32 to <=5, got ${totalMigRt}`);
+  assert.ok(totalTasks <= 26, `Expected total guided tasks to drop from 83 to <=26, got ${totalTasks}`);
+  assert.ok(totalRuntime <= 20, `Expected app-runtime tasks <=20, got ${totalRuntime}`);
 });

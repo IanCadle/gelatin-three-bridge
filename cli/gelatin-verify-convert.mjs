@@ -1018,6 +1018,298 @@ export function evaluateRaycasterParity(refHits, candHits, maxDistDelta = DEFAUL
   };
 }
 
+export const DEFAULT_BEHAVIORAL_THRESHOLDS = Object.freeze({
+  minVisibleAlphaFraction: 0.005, // >= 0.5% non-transparent pixels on opened panel/preview
+  minRgbStdDev: 2.0,              // non-flat visual content (rejects solid white/black/grey blank panels)
+  minUniqueColors: 4,             // distinct quantized RGB buckets
+  pixelChangeDeltaMin: 4,         // per-channel delta to count a pixel as changed after interaction
+  minChangedFraction: 0.002,      // >= 0.2% pixels changed after Push / shader edit / camera move / toggle
+  minMeanAbsDelta: 0.05,          // non-zero average pixel mutation
+  minPayloadBytes: 16,
+});
+
+const SWALLOWED_UI_ERROR_RE = /\b(?:is not a function|cannot read propert|gpu preview unavailable|webgpu unavailable|shader (?:compile|compilation) (?:error|failed)|failed to (?:render|export|load|capture)|uncaught|typeerror|referenceerror)\b/i;
+
+function analyzePixelRegion(rgba, width, height) {
+  if (!rgba || !width || !height || rgba.length < width * height * 4) {
+    return { valid: false, visibleAlphaFraction: 0, rgbStdDev: 0, uniqueColorBuckets: 0 };
+  }
+  const total = width * height;
+  let visible = 0;
+  let sumR = 0, sumG = 0, sumB = 0;
+  let sumR2 = 0, sumG2 = 0, sumB2 = 0;
+  const buckets = new Set();
+  for (let i = 0; i < total; i++) {
+    const o = i * 4;
+    const a = rgba[o + 3];
+    if (a < 8) continue;
+    visible++;
+    const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+    sumR += r; sumG += g; sumB += b;
+    sumR2 += r * r; sumG2 += g * g; sumB2 += b * b;
+    if (buckets.size < 64) {
+      buckets.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+    }
+  }
+  const visibleAlphaFraction = visible / Math.max(1, total);
+  if (visible === 0) {
+    return { valid: true, visibleAlphaFraction: 0, rgbStdDev: 0, uniqueColorBuckets: 0 };
+  }
+  const mr = sumR / visible, mg = sumG / visible, mb = sumB / visible;
+  const vr = Math.max(0, sumR2 / visible - mr * mr);
+  const vg = Math.max(0, sumG2 / visible - mg * mg);
+  const vb = Math.max(0, sumB2 / visible - mb * mb);
+  const rgbStdDev = Math.sqrt((vr + vg + vb) / 3);
+  return {
+    valid: true,
+    visibleAlphaFraction: +visibleAlphaFraction.toFixed(5),
+    rgbStdDev: +rgbStdDev.toFixed(3),
+    uniqueColorBuckets: buckets.size,
+  };
+}
+
+function comparePixelChange(beforeRgba, afterRgba, width, height, deltaMin) {
+  if (!beforeRgba || !afterRgba || !width || !height) {
+    return { valid: false, changedFraction: 0, meanAbsDelta: 0 };
+  }
+  const total = Math.min(width * height, Math.floor(beforeRgba.length / 4), Math.floor(afterRgba.length / 4));
+  if (total <= 0) return { valid: false, changedFraction: 0, meanAbsDelta: 0 };
+  let changed = 0;
+  let absSum = 0;
+  for (let i = 0; i < total; i++) {
+    const o = i * 4;
+    const dr = Math.abs(afterRgba[o] - beforeRgba[o]);
+    const dg = Math.abs(afterRgba[o + 1] - beforeRgba[o + 1]);
+    const db = Math.abs(afterRgba[o + 2] - beforeRgba[o + 2]);
+    const da = Math.abs(afterRgba[o + 3] - beforeRgba[o + 3]);
+    absSum += (dr + dg + db + da) * 0.25;
+    if (Math.max(dr, dg, db, da) >= deltaMin) changed++;
+  }
+  return {
+    valid: true,
+    changedFraction: +(changed / total).toFixed(5),
+    meanAbsDelta: +(absSum / total).toFixed(4),
+  };
+}
+
+function validateExportPayload(item, t) {
+  const name = String(item?.name ?? 'export');
+  const raw = item?.bytes ?? item?.data ?? null;
+  const bytes = raw instanceof Uint8Array
+    ? raw
+    : (typeof raw === 'string' ? new TextEncoder().encode(raw) : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : null));
+  const minBytes = item?.minBytes ?? t.minPayloadBytes;
+  if (!bytes || bytes.byteLength < minBytes) {
+    return { name, ok: false, byteLength: bytes?.byteLength ?? 0, reason: `Payload too small (${bytes?.byteLength ?? 0} < ${minBytes} bytes)` };
+  }
+  const kind = String(item?.kind ?? path.extname(name).replace(/^\./, '')).toLowerCase();
+  if (kind === 'png') {
+    if (bytes.byteLength < 8 || bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) {
+      return { name, ok: false, byteLength: bytes.byteLength, reason: 'Invalid PNG magic header' };
+    }
+    try {
+      const dec = decodePNG(bytes);
+      const stats = analyzePixelRegion(dec.rgba, dec.width, dec.height);
+      const nonBlank = stats.visibleAlphaFraction >= t.minVisibleAlphaFraction
+        && (stats.rgbStdDev >= t.minRgbStdDev || stats.uniqueColorBuckets >= t.minUniqueColors);
+      if (!nonBlank) {
+        return { name, ok: false, byteLength: bytes.byteLength, reason: `Exported PNG is blank (alphaFrac=${stats.visibleAlphaFraction}, stdDev=${stats.rgbStdDev})` };
+      }
+      return { name, ok: true, byteLength: bytes.byteLength, width: dec.width, height: dec.height, stats };
+    } catch (err) {
+      return { name, ok: false, byteLength: bytes.byteLength, reason: `PNG decode failed: ${err?.message || String(err)}` };
+    }
+  }
+  if (kind === 'glb') {
+    if (bytes.byteLength < 12) return { name, ok: false, byteLength: bytes.byteLength, reason: 'GLB truncated (< 12 bytes)' };
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const magic = dv.getUint32(0, true);
+    const ver = dv.getUint32(4, true);
+    const len = dv.getUint32(8, true);
+    if (magic !== 0x46546c67 || ver !== 2 || len > bytes.byteLength) {
+      return { name, ok: false, byteLength: bytes.byteLength, reason: `Invalid GLB header (magic=0x${magic.toString(16)}, ver=${ver}, len=${len})` };
+    }
+    return { name, ok: true, byteLength: bytes.byteLength };
+  }
+  if (kind === 'zip') {
+    if (bytes.byteLength < 22 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+      return { name, ok: false, byteLength: bytes.byteLength, reason: 'Invalid or empty ZIP archive (missing PK\\x03\\x04 local file header)' };
+    }
+    return { name, ok: true, byteLength: bytes.byteLength };
+  }
+  if (kind === 'json') {
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(bytes));
+      if (parsed === null || (typeof parsed === 'object' && Object.keys(parsed).length === 0)) {
+        return { name, ok: false, byteLength: bytes.byteLength, reason: 'Exported JSON payload is empty' };
+      }
+      return { name, ok: true, byteLength: bytes.byteLength };
+    } catch (err) {
+      return { name, ok: false, byteLength: bytes.byteLength, reason: `Invalid JSON export: ${err?.message || String(err)}` };
+    }
+  }
+  if (kind === 'obj') {
+    const text = new TextDecoder().decode(bytes);
+    if (!/^v\s+-?\d/m.test(text)) {
+      return { name, ok: false, byteLength: bytes.byteLength, reason: 'Exported OBJ contains no vertex records' };
+    }
+    return { name, ok: true, byteLength: bytes.byteLength };
+  }
+  return { name, ok: true, byteLength: bytes.byteLength };
+}
+
+/**
+ * Evaluate Behavioral UI Journeys Gate — catches blank dialogs/previews, no-op interactive buttons,
+ * swallowed UI error banners, and empty/corrupted exports that static checks & landing-page screenshots miss.
+ *
+ * Each journey entry supports:
+ *  - `name`: human-readable journey label (e.g. 'rig-push', 'sprite-export-dialog', 'shader-editor-preview')
+ *  - `panelRgba`, `width`, `height`: opened panel/preview capture (verified non-blank)
+ *  - `beforeRgba`, `afterRgba`, `width`, `height`: pre/post interactive action captures (verified pixels actually changed)
+ *  - `consoleErrors`, `pageErrors`, `uiErrors`, `webgpuErrors`, `uiStatusText`: uncaught & swallowed error detection
+ *  - `exportedPayloads`: array of `{ name, kind, bytes, minBytes? }` verified non-empty, structurally valid, and non-blank
+ *  - `requireDistinctPayloads`: when true, verifies >= 2 exported payloads are not byte-identical copies
+ */
+export function evaluateBehavioralJourneys(journeys, thresholds = DEFAULT_BEHAVIORAL_THRESHOLDS) {
+  const t = { ...DEFAULT_BEHAVIORAL_THRESHOLDS, ...thresholds };
+  const list = Array.isArray(journeys) ? journeys : [];
+  if (list.length === 0) {
+    return {
+      pass: false,
+      summary: { total: 0, passed: 0, failed: 0, errorCount: 0 },
+      results: [],
+      failures: [{ journey: '<none>', check: 'nonEmptyJourneys', reason: 'No behavioral UI journeys supplied' }],
+    };
+  }
+
+  const results = [];
+  const failures = [];
+  let totalErrors = 0;
+
+  for (const j of list) {
+    const name = String(j?.name ?? `journey_${results.length + 1}`);
+    const w = Number(j?.width ?? 0);
+    const h = Number(j?.height ?? 0);
+    const checks = {};
+    const details = {};
+
+    // 1. Non-blank panel / preview verification
+    const panelRgba = j?.panelRgba ?? (j?.afterRgba && !j?.beforeRgba ? j.afterRgba : null);
+    if (panelRgba !== null) {
+      const minAlpha = j?.expectedMinNonBlankFraction ?? t.minVisibleAlphaFraction;
+      const stats = analyzePixelRegion(panelRgba, w, h);
+      const ok = stats.valid
+        && stats.visibleAlphaFraction >= minAlpha
+        && (stats.rgbStdDev >= t.minRgbStdDev || stats.uniqueColorBuckets >= t.minUniqueColors);
+      checks.panelNonBlank = ok;
+      details.panel = stats;
+      if (!ok) {
+        failures.push({
+          journey: name,
+          check: 'panelNonBlank',
+          reason: `Panel/preview appears blank (visibleAlpha=${stats.visibleAlphaFraction}, rgbStdDev=${stats.rgbStdDev}, uniqueColors=${stats.uniqueColorBuckets})`,
+        });
+      }
+    }
+
+    // 2. Interactive action pixel-change verification (catches fake no-op buttons / dead controls!)
+    if (j?.beforeRgba != null || j?.afterRgba != null) {
+      if (j?.beforeRgba != null && j?.afterRgba != null) {
+        const minChanged = j?.expectedMinChangedFraction ?? t.minChangedFraction;
+        const delta = comparePixelChange(j.beforeRgba, j.afterRgba, w, h, t.pixelChangeDeltaMin);
+        const afterStats = analyzePixelRegion(j.afterRgba, w, h);
+        const afterNonBlank = afterStats.valid
+          && afterStats.visibleAlphaFraction >= (j?.expectedMinNonBlankFraction ?? t.minVisibleAlphaFraction)
+          && (afterStats.rgbStdDev >= t.minRgbStdDev || afterStats.uniqueColorBuckets >= t.minUniqueColors);
+        const changedOk = delta.valid && delta.changedFraction >= minChanged && delta.meanAbsDelta >= t.minMeanAbsDelta;
+        checks.afterNonBlank = afterNonBlank;
+        checks.actionChangedPixels = changedOk;
+        details.interaction = { ...delta, afterStats };
+        if (!afterNonBlank) {
+          failures.push({
+            journey: name,
+            check: 'afterNonBlank',
+            reason: `Post-action frame is blank (visibleAlpha=${afterStats.visibleAlphaFraction}, rgbStdDev=${afterStats.rgbStdDev})`,
+          });
+        }
+        if (!changedOk) {
+          failures.push({
+            journey: name,
+            check: 'actionChangedPixels',
+            reason: `Interactive action produced no measurable pixel change (changedFraction=${delta.changedFraction} < ${minChanged}, meanAbsDelta=${delta.meanAbsDelta})`,
+          });
+        }
+      }
+    }
+
+    // 3. Zero uncaught & swallowed console / page / WebGPU / UI errors
+    const errs = [];
+    for (const e of j?.consoleErrors ?? []) if (e) errs.push({ source: 'console', text: String(e) });
+    for (const e of j?.pageErrors ?? []) if (e) errs.push({ source: 'page', text: String(e) });
+    for (const e of j?.webgpuErrors ?? []) if (e) errs.push({ source: 'webgpu', text: String(e) });
+    for (const e of j?.uiErrors ?? []) if (e) errs.push({ source: 'ui-swallowed', text: String(e) });
+    if (j?.uiStatusText && SWALLOWED_UI_ERROR_RE.test(String(j.uiStatusText))) {
+      errs.push({ source: 'ui-banner', text: String(j.uiStatusText).slice(0, 200) });
+    }
+    totalErrors += errs.length;
+    checks.zeroErrors = errs.length === 0;
+    details.errors = errs;
+    if (errs.length > 0) {
+      failures.push({
+        journey: name,
+        check: 'zeroErrors',
+        reason: `${errs.length} error(s): ${errs.slice(0, 3).map((e) => `[${e.source}] ${e.text}`).join(' | ')}`,
+      });
+    }
+
+    // 4. Exported payload integrity (non-empty, valid magic header, non-blank PNGs, optional distinctness)
+    if (Array.isArray(j?.exportedPayloads) && j.exportedPayloads.length > 0) {
+      const payloadReports = j.exportedPayloads.map((p) => validateExportPayload(p, t));
+      let allPayloadsOk = payloadReports.every((r) => r.ok);
+      if (allPayloadsOk && j.requireDistinctPayloads && j.exportedPayloads.length >= 2) {
+        const first = j.exportedPayloads[0]?.bytes ?? j.exportedPayloads[0]?.data;
+        const allIdentical = j.exportedPayloads.slice(1).every((p) => {
+          const b = p?.bytes ?? p?.data;
+          if (!first || !b || first.length !== b.length) return false;
+          for (let k = 0; k < first.length; k++) if (first[k] !== b[k]) return false;
+          return true;
+        });
+        if (allIdentical) {
+          allPayloadsOk = false;
+          failures.push({
+            journey: name,
+            check: 'distinctPayloads',
+            reason: `All ${j.exportedPayloads.length} exported payloads are byte-identical (expected distinct frames/outputs)`,
+          });
+        }
+      }
+      checks.exportsValid = allPayloadsOk;
+      details.exports = payloadReports;
+      for (const r of payloadReports) {
+        if (!r.ok) {
+          failures.push({ journey: name, check: 'exportsValid', reason: `${r.name}: ${r.reason}` });
+        }
+      }
+    }
+
+    const journeyPass = Object.keys(checks).length > 0 && Object.values(checks).every(Boolean);
+    results.push({ name, pass: journeyPass, checks, details });
+  }
+
+  const passed = results.filter((r) => r.pass).length;
+  return {
+    pass: failures.length === 0 && passed === results.length,
+    summary: {
+      total: results.length,
+      passed,
+      failed: results.length - passed,
+      errorCount: totalErrors,
+    },
+    results,
+    failures,
+  };
+}
+
 /**
  * Evaluate Gate 4 GPU resource leak check across resize + 5x rebuild/dispose cycles.
  */

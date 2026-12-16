@@ -1,12 +1,13 @@
 // Three.js r187 Object3D scene graph backed by an SoA dirty-bit WorldMatrixSlab
 // (optionally accelerated by `#![no_std]` SIMD128 `dist/gelatin_xform.wasm`, with seamless JS fallback).
-import { AttachedBindMode, WebGLCoordinateSystem } from './constants.mjs';
+import { AttachedBindMode, FloatType, RGBAFormat, WebGLCoordinateSystem } from './constants.mjs';
 import {
   BufferAttribute, BufferGeometry, CylinderGeometry,
   Float32BufferAttribute, InstancedBufferAttribute,
 } from './geometry.mjs';
 import { LineBasicMaterial, MeshBasicMaterial, PointsMaterial } from './materials.mjs';
 import { Box3, Color, Euler, EventDispatcher, Matrix3, Matrix4, MathUtils, Quaternion, Sphere, Vector2, Vector3 } from './math.mjs';
+import { DataTexture } from './textures.mjs';
 import { createXformSlab } from './xform-wasm.mjs';
 
 let _objId = 1;
@@ -810,14 +811,28 @@ export class Skeleton {
       b.matrix.decompose(b.position, b.quaternion, b.scale);
     }
   }
+  computeBoneTexture() {
+    let size = Math.sqrt(Math.max(1, this.bones.length) * 4);
+    size = Math.max(4, Math.ceil(size / 4) * 4);
+    const data = new Float32Array(size * size * 4);
+    data.set(this.boneMatrices.subarray(0, Math.min(this.boneMatrices.length, data.length)));
+    this.boneMatrices = data;
+    this.boneTexture = new DataTexture(data, size, size, RGBAFormat, FloatType);
+    this.boneTexture.needsUpdate = true;
+    return this;
+  }
   update() {
     for (let i = 0; i < this.bones.length; i++) {
       const b = this.bones[i];
       _m1.multiplyMatrices(b ? b.matrixWorld : _idMat, this.boneInverses[i] ?? _idMat);
       _m1.toArray(this.boneMatrices, i * 16);
     }
+    if (this.boneTexture) this.boneTexture.needsUpdate = true;
   }
-  dispose() {}
+  dispose() {
+    this.boneTexture?.dispose?.();
+    this.boneTexture = null;
+  }
 }
 
 export class SkinnedMesh extends Mesh {

@@ -2,6 +2,8 @@
 
 Zero-overhead **Three.js r187 → Gelatin WebGPU** dual-mode conversion toolkit: a zero-edit **drop-in runtime bridge (`--mode drop-in`)**, a type-directed **source-to-source native `@gelatin/engine` compiler (`--mode migrate`)**, and a **5/7-Gate automated verification harness**. Run unmodified real-world Three.js WebGL2 / WebGPU / TSL apps natively on **Gelatin WebGPU**, or migrate them outright into 100% pure `@gelatin/engine` repositories with **zero `three` or `@gelatin/three-bridge` runtime dependencies**.
 
+> **AI Coding Agents (Claude, Codex, Gemini, Cursor):** Read [`llms.txt`](./llms.txt) (also exported as `@gelatin/three-bridge/llms.txt`) for the concise 4-step migration & gap-filling playbook, decision matrix, and Top 10 WebGPU/Gelatin pitfalls.
+
 ## 3-Layer + SIMD Architecture
 
 1. **Layer 1 — Fast-Path Gelatin WebGPU Runtime (`src/{renderer,scene-graph,materials,geometry,textures,math,animation,raycaster}.mjs`):**
@@ -16,8 +18,8 @@ Zero-overhead **Three.js r187 → Gelatin WebGPU** dual-mode conversion toolkit:
    - `#![no_std]` WebAssembly SIMD128 scene-graph matrix hierarchy & world-transform batch evaluator (shipped pre-built in `dist/gelatin_xform.wasm`, zero Rust toolchain required for JS consumers).
 5. **Dual-Mode Conversion & 7-Gate Verification CLIs (`cli/gelatin-convert.mjs`, `cli/gelatin-verify-convert.mjs`, `src/migrate/`):**
    - **`gelatin-convert --mode drop-in`** *(default; alias `--mode alias`)*: Scaffolds non-invasive Gelatin bridge configs without modifying upstream `src/*`.
-   - **`gelatin-convert --mode migrate`** *(CLI-only TypeScript `TypeChecker`, `0 KB` runtime)*: True 3-tier source-to-source compiler rewriting Three.js repos into 100% pure, idiomatic `@gelatin/engine` code (`0` `three`, `0` `@types/three`, `0` `@gelatin/three-bridge`, `0` disguised mini-shims):
-     - **Tier 1:** Deterministic AST lowering for scene/viewer, cameras (`fov` deg → `fovY` rad), `vec3`/`mat4`/`quat`/Euler, exact sRGB-vs-linear `Color`, named geometries / zero-copy `MeshData`, PBR `MaterialInput` (`shadowCatcher: true`), Clustered Forward+ lights, static/dynamic `CompactScatter` (`updateScatter` + `RGB555` tint), glTF/animations, and picking/BVH raycasting.
+   - **`gelatin-convert --mode migrate`** *(CLI-only TypeScript `TypeChecker`, `0 KB` runtime)*: True 3-tier source-to-source compiler rewriting Three.js, React Three Fiber, Drei, and ecosystem repos into 100% pure, idiomatic `@gelatin/engine` code (`0` `three`, `0` `@types/three`, `0` `@gelatin/three-bridge`, `0` `@react-three/*`, `0` disguised mini-shims):
+     - **Tier 1:** Deterministic AST lowering for scene/viewer, cameras (`fov` deg → `fovY` rad), `vec3`/`mat4`/`quat`/Euler, exact sRGB-vs-linear `Color`, named geometries / zero-copy `MeshData`, PBR `MaterialInput` (`shadowCatcher: true`), Clustered Forward+ lights & static sun shadows (`shadowAutoUpdate: false` + `shadowBounds` + `viewer.invalidateSunShadow()`), static/dynamic `CompactScatter` (`updateScatter` + `RGB555` tint), glTF/animations, picking/BVH raycasting, **React Three Fiber / Drei JSX** (`@gelatin/engine/react` `createGelatinReact` / `<GelatinCanvas>`), and **ecosystem addons** (`postprocessing`, `CanvasTexture`/`VideoTexture`, `Points`/`Sprite`/`Line2`, `AudioListener`/`PositionalAudio`, `CSS2DRenderer`/`troika-three-text`, `cannon-es`/`@react-three/rapier`, `WebXR` IR).
      - **Tier 2:** Automated `three/tsl` → `defineMaterial()` FieldGraph JS/TS lifting, ahead-of-time Rust `naga 31.0.1` GLSL → `.wgsl.mjs` emission (`0` runtime Naga, Reversed-Z + top-left UV normalization), and whole-program Pass-DAG recognizers collapsing FFT/PostFX/WBOIT/planar-mirror chains.
      - **Tier 3:** Honest boundary emitting machine-verifiable `gelatin-migrate.ir.json` + `TODO_GELATIN_MIGRATE(<ID>)` markers that hard-fail Gate 0 until resolved natively.
    - **`gelatin-verify-convert`**: Automated side-by-side live GPU verifier supporting **5-Gate `--verify-mode drop-in`** and **7-Gate `--verify-mode migrate`**:
@@ -77,7 +79,7 @@ node cli/gelatin-verify-convert.mjs --verify-mode migrate --cand-repo <native-ou
 ## Running Tests
 
 ```bash
-# Full Node unit, metric & migration compiler suite (177 tests, CPU-only)
+# Full Node unit, metric & migration compiler suite (235+ tests, CPU-only)
 node --test test/*.test.mjs cli/verify-metrics.test.mjs test/migrate/*.test.mjs
 
 # Rust WASM GLSL bridge unit tests

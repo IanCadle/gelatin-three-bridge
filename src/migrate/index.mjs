@@ -14,7 +14,8 @@ import { matchOceanFftPasses } from './recognizers/ocean-fft-matcher.mjs';
 import { matchPostFxPasses } from './recognizers/postfx-matcher.mjs';
 import { matchWboitAndMirrorPasses } from './recognizers/wboit-mirror-matcher.mjs';
 import { liftTslMaterials } from './lowerers/tier2-tsl-lifter.mjs';
-import { liftGlslShadersAot } from './lowerers/tier2-glsl-aot.mjs';
+import { liftGlslShadersAot, buildProjectGlslConstTable } from './lowerers/tier2-glsl-aot.mjs';
+import { liftRenderTargetsAndReadbacks } from './lowerers/tier2-rt-readback.mjs';
 import { PatchSet, applyTextPatches, planImportEdits } from './codegen/patch-emitter.mjs';
 import {
   rewritePackageJson,
@@ -23,6 +24,7 @@ import {
   scanLegacyBuildScriptsAndHtml,
 } from './codegen/pkg-bundler-rewriter.mjs';
 import { buildMigrateIr, createPassDagNode, createWorkItem, formatBlockingMarker, serializeMigrateIr } from './ir/schema.mjs';
+import { buildSolverPlan, formatSolverPlan } from './ir/solver-contract.mjs';
 import { lintNativePurity, lintSourceText } from './ir/purity-linter.mjs';
 
 const COPY_SKIP_DIRS = new Set([
@@ -43,6 +45,8 @@ const COPY_SKIP_DIRS = new Set([
 async function loadOptionalTier1Lowerers() {
   const loaded = [];
   const specs = [
+    { path: './lowerers/tier1-r3f-drei.mjs', fn: 'lowerR3fDrei' },
+    { path: './lowerers/tier1-ecosystem.mjs', fn: 'lowerEcosystem' },
     { path: './lowerers/tier1-scene-math.mjs', fn: 'lowerSceneMath' },
     { path: './lowerers/tier1-geom-mat.mjs', fn: 'lowerGeomMat' },
     { path: './lowerers/tier1-instancing.mjs', fn: 'lowerInstancing' },
@@ -192,6 +196,15 @@ export async function migrateThreeRepo(input, opts = {}) {
   const postfxRes = matchPostFxPasses(passDag, programCtx);
   const wboitMirrorRes = matchWboitAndMirrorPasses(passDag, programCtx);
   const scriptHtmlScan = scanLegacyBuildScriptsAndHtml(input);
+  const projectConstTable = buildProjectGlslConstTable(programCtx);
+
+  const matchedSubsystemFiles = new Set([
+    ...oceanRes.matches.map((m) => m.file),
+    ...postfxRes.matches.map((m) => m.file),
+    ...wboitMirrorRes.wboitMatches.map((m) => m.file),
+    ...wboitMirrorRes.mirrorMatches.map((m) => m.file),
+  ]);
+  const cubeProbeFiles = new Set((passDag.cubeProbes ?? []).map((p) => p.file));
 
   // 3. Load available Tier-1 lowerers (M3-A) alongside our Tier-2 lifters (M3-B)
   const tier1Lowerers = opts.skipTier1 ? [] : await loadOptionalTier1Lowerers();
@@ -244,20 +257,35 @@ export async function migrateThreeRepo(input, opts = {}) {
 
   let tier1Files = 0;
   let tier2Files = 0;
+  const rtLoweringTotals = {
+    liftedRts: 0,
+    escalatedRts: 0,
+    liftedRtPasses: 0,
+    liftedRtOps: 0,
+    liftedReadbacks: 0,
+    liftedTestHarnesses: 0,
+    liftedCapQueries: 0,
+  };
 
-  // 4. Per-File Lowering Loop (Tier-2 first so macro shader/TSL lifts claim outer spans, then Tier-1 non-overlapping!)
+  // 4. Per-File Lowering Loop (Tier-2 first so macro shader/TSL/RT lifts claim outer spans, then Tier-1 non-overlapping!)
   for (const sf of sourceFiles) {
     const relFile = getRelativePath(sf.fileName);
     const fileSym = symbolTable.byFile[relFile];
     const originalText = sf.getFullText();
 
+    const hasImplicitEcosystemOrXr =
+      /\bnavigator\.xr\b|\.xr\.(?:enabled|setAnimationLoop)\b/.test(originalText) ||
+      (/<[ \t]*(?:mesh|group|instancedMesh|boxGeometry|sphereGeometry|planeGeometry|cylinderGeometry|torusGeometry|meshStandardMaterial|meshPhysicalMaterial|meshBasicMaterial|ambientLight|directionalLight|pointLight|spotLight)\b/.test(originalText) &&
+        /\.[jt]sx$/i.test(relFile));
+
     if (
-      !fileSym ||
-      (fileSym.imports.length === 0 &&
-        fileSym.constructors.length === 0 &&
-        fileSym.classes.length === 0 &&
-        fileSym.methodCalls.length === 0 &&
-        (fileSym.duckTypedParams?.length ?? 0) === 0)
+      !hasImplicitEcosystemOrXr &&
+      (!fileSym ||
+        (fileSym.imports.length === 0 &&
+          fileSym.constructors.length === 0 &&
+          fileSym.classes.length === 0 &&
+          fileSym.methodCalls.length === 0 &&
+          (fileSym.duckTypedParams?.length ?? 0) === 0))
     ) {
       fileResults.push({
         file: relFile,
@@ -286,10 +314,26 @@ export async function migrateThreeRepo(input, opts = {}) {
       workItems: fileWorkItems,
       diagnostics: fileDiagnostics,
       emittedFiles,
+      projectConstTable,
+      matchedSubsystemFiles,
+      cubeProbeFiles,
+      liftedRtSpans: new Set(),
+      liftedReadbackStarts: new Set(),
+      liftedGlContextStarts: new Set(),
+      extraRemoveModules: [],
       options: opts,
     };
 
-    // Tier-2 lifters first
+    // Tier-2 lifters first (automated RT/readback/test-harness -> TSL -> AOT Naga 16-sampler GLSL->WGSL)
+    const rtRes = liftRenderTargetsAndReadbacks(ctx);
+    rtLoweringTotals.liftedRts += rtRes.liftedRts;
+    rtLoweringTotals.escalatedRts += rtRes.escalatedRts;
+    rtLoweringTotals.liftedRtPasses += rtRes.liftedRtPasses;
+    rtLoweringTotals.liftedRtOps += rtRes.liftedRtOps;
+    rtLoweringTotals.liftedReadbacks += rtRes.liftedReadbacks;
+    rtLoweringTotals.liftedTestHarnesses += rtRes.liftedTestHarnesses;
+    rtLoweringTotals.liftedCapQueries += rtRes.liftedCapQueries;
+
     const tslRes = liftTslMaterials(ctx);
     const glslRes = await liftGlslShadersAot(ctx);
 
@@ -303,9 +347,16 @@ export async function migrateThreeRepo(input, opts = {}) {
     const merged = mergeNonOverlappingEdits(patches, tier1StagePatches.edits);
     const tier1EditCount = merged.accepted.length;
 
-    // Plan deduplicated ESM import rewrites (strip all `three*` & `@gelatin/three-bridge*`, add used `@gelatin/engine*` / `.wgsl.mjs`)
+    // Plan deduplicated ESM import rewrites (strip all `three*`, `@gelatin/three-bridge*`, R3F/Drei & lowered ecosystem modules; add used `@gelatin/engine*` / `.wgsl.mjs`)
     const importPlan = planImportEdits(sf, ts, {
-      removeModules: [/^three(?:\/|$)/, /^@gelatin\/three-bridge(?:\/|$)/, /^@types\/three(?:\/|$)/],
+      removeModules: [
+        /^three(?:\/|$)/,
+        /^@gelatin\/three-bridge(?:\/|$)/,
+        /^@types\/three(?:\/|$)/,
+        /^@react-three\/(?:fiber|drei|postprocessing|rapier)(?:\/|$)/,
+        /^troika-three-text(?:\/|$)/,
+        ...ctx.extraRemoveModules,
+      ],
       addImports: importsMapToAddRequests(imports),
     });
     mergeNonOverlappingEdits(patches, importPlan.edits);
@@ -313,9 +364,15 @@ export async function migrateThreeRepo(input, opts = {}) {
     const nextText = patches.size > 0 ? patches.apply() : originalText;
     const changed = nextText !== originalText;
 
-    const hadTier2 = tslRes.liftedCount > 0 || glslRes.liftedCount > 0 || glslRes.builtinTraitCount > 0 || fileSym.highestTier === 'tier2';
+    const hadTier2 =
+      rtRes.liftedRts > 0 ||
+      rtRes.liftedReadbacks > 0 ||
+      tslRes.liftedCount > 0 ||
+      glslRes.liftedCount > 0 ||
+      glslRes.builtinTraitCount > 0 ||
+      fileSym?.highestTier === 'tier2';
     if (hadTier2) tier2Files++;
-    else if (tier1EditCount > 0 || importPlan.removedCount > 0 || fileSym.highestTier === 'tier1') tier1Files++;
+    else if (tier1EditCount > 0 || importPlan.removedCount > 0 || fileSym?.highestTier === 'tier1') tier1Files++;
 
     allWorkItems.push(...fileWorkItems);
     allDiagnostics.push(...fileDiagnostics);
@@ -323,7 +380,7 @@ export async function migrateThreeRepo(input, opts = {}) {
     fileResults.push({
       file: relFile,
       changed,
-      tier: fileSym.highestTier,
+      tier: fileSym?.highestTier ?? (tier1EditCount > 0 ? 'tier1' : 'none'),
       text: nextText,
       originalText,
       editCount: patches.size,
@@ -334,6 +391,17 @@ export async function migrateThreeRepo(input, opts = {}) {
     });
   }
 
+  // Track lowered ecosystem packages (`cannon-es`, `postprocessing`, `n8ao`) for package.json stripping
+  const loweredEcosystemPkgs = new Set();
+  for (const imp of symbolTable.imports ?? []) {
+    if (imp.family === 'cannon-es') loweredEcosystemPkgs.add('cannon-es');
+    if (imp.family === 'postprocessing') {
+      loweredEcosystemPkgs.add('postprocessing');
+      loweredEcosystemPkgs.add('n8ao');
+    }
+  }
+  const extraRemovedPackages = [...loweredEcosystemPkgs];
+
   // 5. Rewrite package.json, vite.config.*, tsconfig.json
   const configResults = [];
   if (!isVirtual) {
@@ -341,7 +409,7 @@ export async function migrateThreeRepo(input, opts = {}) {
     const pkgPath = path.join(absRoot, 'package.json');
     if (fs.existsSync(pkgPath)) {
       const before = fs.readFileSync(pkgPath, 'utf8');
-      const res = rewritePackageJson(before, { gelatinVersion });
+      const res = rewritePackageJson(before, { gelatinVersion, extraRemovedPackages });
       configResults.push({ file: 'package.json', ...res });
     }
     for (const name of ['vite.config.ts', 'vite.config.mts', 'vite.config.js', 'vite.config.mjs']) {
@@ -359,7 +427,7 @@ export async function migrateThreeRepo(input, opts = {}) {
     }
   } else {
     if (typeof input.files['package.json'] === 'string') {
-      const res = rewritePackageJson(input.files['package.json'], { gelatinVersion });
+      const res = rewritePackageJson(input.files['package.json'], { gelatinVersion, extraRemovedPackages });
       configResults.push({ file: 'package.json', ...res });
     }
     for (const name of ['vite.config.ts', 'vite.config.mts', 'vite.config.js', 'vite.config.mjs']) {
@@ -434,6 +502,7 @@ export async function migrateThreeRepo(input, opts = {}) {
     workItems: dedupWorkItems,
     metadata: {
       tier1LowerersActive: tier1Lowerers.map((l) => l.name),
+      rtReadbackLowering: rtLoweringTotals,
       duckTypedParamsPropagated: symbolTable.duckTypedSites?.length ?? 0,
       buildScriptAndHtmlFindings: scriptHtmlScan.findings,
       recognizers: {
@@ -453,6 +522,9 @@ export async function migrateThreeRepo(input, opts = {}) {
     },
   });
   const irJson = serializeMigrateIr(ir);
+  const pkgScripts = configResults.find((c) => c.file === 'package.json')?.pkg?.scripts ?? null;
+  const solverPlan = buildSolverPlan(ir, { pkgScripts });
+  const solverPlanJson = `${JSON.stringify(solverPlan, null, 2)}\n`;
 
   // 7. Write output directory when requested and `!dryRun`
   const writtenFiles = [];
@@ -485,6 +557,10 @@ export async function migrateThreeRepo(input, opts = {}) {
     if (emitIr || dedupWorkItems.length > 0) {
       fs.writeFileSync(path.join(outDir, 'gelatin-migrate.ir.json'), irJson, 'utf8');
       writtenFiles.push('gelatin-migrate.ir.json');
+    }
+    if (opts.solvePlan) {
+      fs.writeFileSync(path.join(outDir, 'gelatin-solve-plan.json'), solverPlanJson, 'utf8');
+      writtenFiles.push('gelatin-solve-plan.json');
     }
   }
 
@@ -540,10 +616,14 @@ export async function migrateThreeRepo(input, opts = {}) {
     writtenFiles,
     ir,
     irJson,
+    solverPlan,
+    solverPlanJson,
     purityReport,
     diagnostics: allDiagnostics,
   };
 }
+
+export { buildSolverPlan, formatSolverPlan };
 
 /** Formats a concise human-readable report for `gelatin-convert --mode migrate`. */
 export function formatMigrationReport(result) {
@@ -553,7 +633,7 @@ export function formatMigrationReport(result) {
   lines.push(`====================================================================`);
   lines.push(` Mode:            migrate | Dry-Run: ${result.dryRun}${result.outDir ? ` | Out: ${result.outDir}` : ''}`);
   lines.push(` Files Scanned:   ${result.ir.summary.totalFiles} (Three.js files: ${result.symbolSummary.filesWithThree})`);
-  lines.push(` Tier Breakdown:  Tier 1 = ${result.ir.summary.tier1AutoLoweredFiles} file(s) | Tier 2 = ${result.ir.summary.tier2ShaderPassLiftedFiles} file(s) | Tier 3 = ${result.ir.summary.tier3GuidedWorkItems} work item(s)`);
+  lines.push(` Tier Breakdown:  Tier 1 = ${result.ir.summary.tier1AutoLoweredFiles} file(s) | Tier 2 = ${result.ir.summary.tier2ShaderPassLiftedFiles} file(s) | Tier 3 = ${result.ir.summary.tier3GuidedWorkItems} work item(s) (runtime=${result.ir.summary.runtimeWorkItems ?? 0}, build=${result.ir.summary.buildWorkItems ?? 0}, test=${result.ir.summary.testWorkItems ?? 0})`);
   lines.push(` Pass-DAG Graph:  ${result.passDagSummary.targetCount} target(s), ${result.passDagSummary.passCount} pass(es), ${result.passDagSummary.edgeCount} edge(s), ${result.passDagSummary.pingPongLoopCount} ping-pong loop(s)`);
   lines.push(` AOT WGSL Files:  ${Object.keys(result.emittedFiles).length} emitted (.wgsl.mjs, 0 runtime Naga)`);
   lines.push(` Gate 0 Purity:   ${result.purityReport.pass ? 'PASS' : `BLOCKED (${result.purityReport.violations.length} violation(s), ${result.ir.summary.unresolvedWorkItems} unresolved Tier-3 item(s))`}`);
@@ -561,7 +641,7 @@ export function formatMigrationReport(result) {
     lines.push(``);
     lines.push(`--- Tier-3 Work Items (gelatin-migrate.ir.json) ---`);
     for (const w of result.ir.workItems) {
-      lines.push(`  [${w.id}] (${w.category}) ${w.files.join(', ')} -> ${w.targetGelatinApi.join(', ')}`);
+      lines.push(`  [${w.id}|${w.scope ?? 'runtime'}] (${w.category}) ${w.files.join(', ')} -> ${w.targetGelatinApi.join(', ')}`);
     }
   }
   lines.push(`====================================================================`);

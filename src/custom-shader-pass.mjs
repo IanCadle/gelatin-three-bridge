@@ -66,6 +66,7 @@ const _BUILTIN_UNIFORM_NAMES = new Set([
   'uG4AmbientColor', 'fogColor', 'fogDensity', 'fogNear', 'fogFar', 'uG4Exposure',
   'uG4ShadowMatrix0', 'uG4ShadowMatrix1', 'uG4ShadowParams', 'uG4ShadowMap0', 'uG4ShadowMap1',
   'envMap', 'envMapIntensity', 'uG4EnvMaxLod', 'uG4PointViewport',
+  'bindMatrix', 'bindMatrixInverse', 'boneTexture',
 ]);
 
 // Fast IEEE-754 float32 -> float16 array conversion for strict WebGPU 1.0 baseline (when float32-filterable is absent!)
@@ -402,6 +403,54 @@ const DEPTH_RESOLVE_MSAA_WGSL = /* wgsl */ `
 }
 `;
 
+export const SYNC_READBACK_BLIT_WGSL = /* wgsl */ `
+struct SyncReadParams {
+  originX: u32,
+  originY: u32,
+  rtHeight: u32,
+  flags: u32,
+};
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> params: SyncReadParams;
+
+@vertex fn vs_srb(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  let x = f32((vid << 1u) & 2u);
+  let y = f32(vid & 2u);
+  return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn linToSrgbCh(c: f32) -> f32 {
+  let x = clamp(c, 0.0, 1.0);
+  return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
+
+@fragment fn fs_srb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let dims = textureDimensions(srcTex, 0);
+  let gx = u32(pos.x);
+  let gy = u32(pos.y);
+  let maxX = max(dims.x, 1u) - 1u;
+  let maxY = max(dims.y, 1u) - 1u;
+  let sx = min(params.originX + gx, maxX);
+  let isGlFlipY = (params.flags & 4u) != 0u;
+  let rtMaxY = max(params.rtHeight, 1u) - 1u;
+  let sy = select(
+    min(rtMaxY - min(params.originY + gy, rtMaxY), maxY),
+    min(params.originY + gy, maxY),
+    isGlFlipY
+  );
+  let texel = textureLoad(srcTex, vec2<i32>(i32(sx), i32(sy)), 0);
+  if ((params.flags & 1u) != 0u) {
+    let a = clamp(texel.a, 0.0, 1.0);
+    return vec4<f32>(a, a, a, 1.0);
+  }
+  var rgb = clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+  if ((params.flags & 2u) != 0u) {
+    rgb = vec3<f32>(linToSrgbCh(rgb.r), linToSrgbCh(rgb.g), linToSrgbCh(rgb.b));
+  }
+  return vec4<f32>(rgb, 1.0);
+}
+`;
+
 const PMREM_COPY_FLIP_WGSL = /* wgsl */ `
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
 @group(0) @binding(1) var srcSamp: sampler;
@@ -589,6 +638,14 @@ export class CustomShaderManager {
     this._shadowPassRegistered = false;
     this._registeredMsaa = 0;
     this._syncBakeCtx = null;
+    this._syncReadGpuCanvas = null;
+    this._syncReadGpuCtx = null;
+    this._syncRead2dCanvas = null;
+    this._syncRead2dCtx = null;
+    this._syncReadFmt = null;
+    this._syncReadBgl = null;
+    this._syncReadPipe = null;
+    this._syncReadUbo = null;
     this._mipBgl = null;
     this._mipMod = null;
     this._mipSamp = null;
@@ -891,6 +948,9 @@ export class CustomShaderManager {
         }
       }
     }
+    if (obj.isSkinnedMesh && obj.skeleton) {
+      defines.USE_SKINNING = 1;
+    }
     if (geom.attributes?.color) defines.USE_COLOR = 1;
     if (mat.side === DoubleSide) defines.DOUBLE_SIDED = 1;
     if (mat.map) defines.USE_MAP = 1;
@@ -981,10 +1041,11 @@ export class CustomShaderManager {
       : '100';
 
     const nonFilteringTextures = [];
+    if (defines.USE_SKINNING) nonFilteringTextures.push('boneTexture');
     for (const [k, u] of Object.entries(shaderUniforms ?? {})) {
       const t = u?.value;
       if (t?.isTexture && (t.isDepthTexture || (t.type === FloatType && t.magFilter === NearestFilter && t.minFilter === NearestFilter))) {
-        nonFilteringTextures.push(k);
+        if (!nonFilteringTextures.includes(k)) nonFilteringTextures.push(k);
       }
     }
 
@@ -1021,7 +1082,7 @@ export class CustomShaderManager {
       pq: isPointQuad,
       rm: remapMode,
       nf: nonFilteringTextures,
-      ch: hashString(ShaderChunk.lights_fragment_begin + ShaderChunk.begin_vertex + ShaderChunk.color_fragment + ShaderChunk.shadowmap_pars_fragment),
+      ch: hashString(ShaderChunk.lights_fragment_begin + ShaderChunk.begin_vertex + ShaderChunk.color_fragment + ShaderChunk.shadowmap_pars_fragment + ShaderChunk.skinning_pars_vertex),
     }));
 
     return { key, request, shaderUniforms, isPointQuad, isFlipY: Boolean(flipY) };
@@ -2064,6 +2125,15 @@ export class CustomShaderManager {
     out.normalMatrix = _normMat;
     out.cameraPosition = _camPos;
     out.cameraWorldMatrix = camera?.matrixWorld ?? _idMat4;
+    if (obj?.isSkinnedMesh && obj.skeleton) {
+      obj.skeleton.update?.();
+      if (!obj.skeleton.boneTexture && obj.skeleton.computeBoneTexture) {
+        obj.skeleton.computeBoneTexture();
+      }
+      out.bindMatrix = obj.bindMatrix ?? _idMat4;
+      out.bindMatrixInverse = obj.bindMatrixInverse ?? _idMat4;
+      out.boneTexture = obj.skeleton.boneTexture ?? null;
+    }
 
     if (compiled?.isTsl && !compiled.isQuadPass) {
       if (camera?.coordinateSystem === WebGPUCoordinateSystem) {
@@ -3663,6 +3733,16 @@ export class CustomShaderManager {
     });
     pass.setBindGroup(0, this.emptyBg);
     pass.setBindGroup(1, this.emptyBg);
+    if (rt.scissorTest && rt.scissor) {
+      const rx = Math.max(0, Math.min(rec.width, Math.floor(rt.scissor.x)));
+      const rw = Math.max(0, Math.min(rec.width - rx, Math.ceil(rt.scissor.z)));
+      const ryGl = Math.max(0, Math.min(rec.height, Math.floor(rt.scissor.y)));
+      const rh = Math.max(0, Math.min(rec.height - ryGl, Math.ceil(rt.scissor.w)));
+      // Offscreen RTs default to GL-Y-flipped vertex coordinates, so row 0 is already OpenGL y=0
+      const useGlY = Boolean(ordered.some((it) => it?.compiled?.isFlipY) || rec.isGlFlipY);
+      const ry = useGlY ? ryGl : Math.max(0, rec.height - ryGl - rh);
+      if (rw > 0 && rh > 0) pass.setScissorRect(rx, ry, rw, rh);
+    }
     const defaultDepthCmp = reversedDepth ? 'greater-equal' : 'less-equal';
     const rtFmtKey = rec.rtFmtKey ?? (rec.rtFmtKey = `${rec.colorFormats.join(',')}|s${rec.samples}`);
     const rtHasDepth = Boolean(dView);
@@ -3851,24 +3931,142 @@ export class CustomShaderManager {
     return buffer;
   }
 
-  /** Lazy sync WebGL2 companion fallback strictly for untouched sync `readRenderTargetPixels()`. */
-  readRenderTargetPixelsSyncFallback(rt, x, y, width, height, buffer, telemetry) {
+  _ensureSyncReadbackResources(format) {
+    if (this._syncReadPipe && this._syncReadFmt === format) return true;
+    const d = this.device;
+    if (!d) return false;
+    const mod = d.createShaderModule({ code: SYNC_READBACK_BLIT_WGSL });
+    this._syncReadBgl = d.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      ],
+    });
+    this._syncReadPipe = d.createRenderPipeline({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [this._syncReadBgl] }),
+      vertex: { module: mod, entryPoint: 'vs_srb' },
+      fragment: { module: mod, entryPoint: 'fs_srb', targets: [{ format }] },
+    });
+    if (!this._syncReadUbo) {
+      this._syncReadUbo = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    }
+    this._syncReadFmt = format;
+    return true;
+  }
+
+  /**
+   * Synchronous WebGPU RT pixel readback for untouched Three.js `renderer.readRenderTargetPixels()`
+   * (e.g. Sprite & Sheet preview capture and G-buffer lighting map readback).
+   * Flushes any queued WebGPU RT passes, then blits the target attachment via two opaque WebGPU passes
+   * (RGB + Alpha, zero premultiply corruption) onto a cached WebGPU canvas and reads back synchronously via 2D canvas.
+   */
+  readRenderTargetPixelsSyncFallback(rt, x, y, width, height, buffer, telemetry, activeCubeFaceIndex = 0, textureIndex = 0) {
+    const w = Math.max(0, width | 0);
+    const h = Math.max(0, height | 0);
+    if (!buffer || w <= 0 || h <= 0) return;
+
+    const rec = rt ? this._rtCache.get(rt.id) : null;
+    if (rec?.pendingClear) {
+      const cEnc = this._frameEncoder ?? (this._frameEncoder = this.device.createCommandEncoder());
+      this._flushPendingClear(rec, cEnc);
+    }
+    if (this._frameEncoder) {
+      this._flushFrameEncoder(false);
+    }
+
+    const attIdx = Math.max(0, textureIndex | 0);
+    const faceIdx = Math.max(0, Math.min(5, activeCubeFaceIndex | 0));
+    const srcView = rec
+      ? (rec.isCube && rec.faceViews ? rec.faceViews[faceIdx] : (rec.colorMip0Views?.[attIdx] ?? rec.colorViews?.[attIdx] ?? null))
+      : null;
+
+    if (srcView && this.device && (typeof OffscreenCanvas !== 'undefined' || typeof document !== 'undefined')) {
+      try {
+        const fmt = (typeof navigator !== 'undefined' && navigator.gpu?.getPreferredCanvasFormat)
+          ? navigator.gpu.getPreferredCanvasFormat()
+          : 'bgra8unorm';
+        if (!this._syncReadGpuCanvas || this._syncReadGpuCanvas.width !== w || this._syncReadGpuCanvas.height !== h) {
+          if (typeof OffscreenCanvas !== 'undefined') {
+            this._syncReadGpuCanvas = new OffscreenCanvas(w, h);
+            this._syncRead2dCanvas = new OffscreenCanvas(w, h);
+          } else {
+            this._syncReadGpuCanvas = document.createElement('canvas');
+            this._syncReadGpuCanvas.width = w;
+            this._syncReadGpuCanvas.height = h;
+            this._syncRead2dCanvas = document.createElement('canvas');
+            this._syncRead2dCanvas.width = w;
+            this._syncRead2dCanvas.height = h;
+          }
+          this._syncReadGpuCtx = this._syncReadGpuCanvas.getContext('webgpu');
+          this._syncRead2dCtx = this._syncRead2dCanvas.getContext('2d', { willReadFrequently: true });
+          if (this._syncReadGpuCtx) {
+            this._syncReadGpuCtx.configure({
+              device: this.device,
+              format: fmt,
+              alphaMode: 'opaque',
+              usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            });
+          }
+        }
+        if (this._syncReadGpuCtx && this._syncRead2dCtx && this._ensureSyncReadbackResources(fmt)) {
+          const isSrgb = Boolean(rec.colorFormats?.[attIdx]?.endsWith?.('-srgb'));
+          const isGlFlipY = Boolean(rec.isGlFlipY);
+          const baseFlags = (isSrgb ? 2 : 0) | (isGlFlipY ? 4 : 0);
+          const uboData = new Uint32Array([Math.max(0, x | 0), Math.max(0, y | 0), rec.height | 0, baseFlags]);
+          const bg = this.device.createBindGroup({
+            layout: this._syncReadBgl,
+            entries: [
+              { binding: 0, resource: srcView },
+              { binding: 1, resource: { buffer: this._syncReadUbo } },
+            ],
+          });
+
+          const blitPass = (alphaPass) => {
+            uboData[3] = baseFlags | (alphaPass ? 1 : 0);
+            this.device.queue.writeBuffer(this._syncReadUbo, 0, uboData);
+            const enc = this.device.createCommandEncoder();
+            const dstView = this._syncReadGpuCtx.getCurrentTexture().createView();
+            const pass = enc.beginRenderPass({
+              colorAttachments: [{ view: dstView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+            });
+            pass.setPipeline(this._syncReadPipe);
+            pass.setBindGroup(0, bg);
+            pass.draw(3);
+            pass.end();
+            this.device.queue.submit([enc.finish()]);
+            this._syncRead2dCtx.clearRect(0, 0, w, h);
+            this._syncRead2dCtx.drawImage(this._syncReadGpuCanvas, 0, 0);
+            return this._syncRead2dCtx.getImageData(0, 0, w, h).data;
+          };
+
+          const rgbData = blitPass(false);
+          const alphaData = blitPass(true);
+          const n = Math.min(w * h * 4, buffer.length);
+          if (buffer instanceof Float32Array) {
+            const inv = 1 / 255;
+            for (let i = 0; i < n; i += 4) {
+              buffer[i] = rgbData[i] * inv;
+              buffer[i + 1] = rgbData[i + 1] * inv;
+              buffer[i + 2] = rgbData[i + 2] * inv;
+              buffer[i + 3] = alphaData[i] * inv;
+            }
+          } else {
+            for (let i = 0; i < n; i += 4) {
+              buffer[i] = rgbData[i];
+              buffer[i + 1] = rgbData[i + 1];
+              buffer[i + 2] = rgbData[i + 2];
+              buffer[i + 3] = alphaData[i];
+            }
+          }
+          if (telemetry?.drawCalls) telemetry.drawCalls.syncBake = (telemetry.drawCalls.syncBake ?? 0);
+          return;
+        }
+      } catch { /* fall through to CPU snapshot */ }
+    }
+
     if (rt?._cpuPixels && rt._cpuPixels.length >= buffer.length) {
       buffer.set(rt._cpuPixels.subarray(0, buffer.length));
       return;
-    }
-    if (typeof OffscreenCanvas !== 'undefined') {
-      try {
-        if (telemetry) telemetry.syncBakeCompanionActive = true;
-        if (!this._syncBakeCtx) {
-          const oc = new OffscreenCanvas(Math.max(1, width), Math.max(1, height));
-          this._syncBakeCtx = oc.getContext('webgl2');
-        }
-        if (this._syncBakeCtx) {
-          this._syncBakeCtx.readPixels(x | 0, y | 0, width | 0, height | 0, this._syncBakeCtx.RGBA, this._syncBakeCtx.UNSIGNED_BYTE, buffer);
-          return;
-        }
-      } catch { /* fall through */ }
     }
     buffer.fill(0);
   }
@@ -3932,6 +4130,14 @@ export class CustomShaderManager {
     this._mipCsNpotUbos.clear();
     try { this._mipCsDummy?.destroy(); } catch {}
     this._mipCsDummy = null;
+    try { this._syncReadUbo?.destroy(); } catch {}
+    this._syncReadUbo = null;
+    this._syncReadPipe = null;
+    this._syncReadBgl = null;
+    this._syncReadGpuCtx = null;
+    this._syncReadGpuCanvas = null;
+    this._syncRead2dCtx = null;
+    this._syncRead2dCanvas = null;
     for (const list of this._readbackPool.values()) {
       for (const b of list) { try { b?.destroy(); } catch {} }
     }

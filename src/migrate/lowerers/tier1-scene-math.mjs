@@ -1443,8 +1443,16 @@ export function lowerSceneMath(ctx) {
         rendererInfo.has(lhs.expression.expression.text)
       ) {
         const info = rendererInfo.get(lhs.expression.expression.text);
-        if (lhs.name.text === 'enabled') info.shadowsEnabled = rhsText === 'true';
-        info.boilerplateStmts.push(node);
+        if (lhs.name.text === 'enabled') {
+          info.shadowsEnabled = rhsText === 'true';
+          info.boilerplateStmts.push(node);
+        } else if (lhs.name.text === 'autoUpdate') {
+          info.shadowAutoUpdate = rhsText;
+          info.boilerplateStmts.push(node);
+        } else if (lhs.name.text === 'type') {
+          info.boilerplateStmts.push(node);
+        }
+        // Note: `renderer.shadowMap.needsUpdate = true` is intentionally NOT stripped so `tier1-geom-mat.mjs` lowers it to `viewer.invalidateSunShadow()`!
       }
     }
     ts.forEachChild(node, preScan);
@@ -1674,8 +1682,23 @@ export function lowerSceneMath(ctx) {
         if (alphaEnabled === true) optParts.push(`alphaMode: 'premultiplied'`);
         if (info?.shadowsEnabled === true) optParts.push('shadows: true');
         else if (info?.shadowsEnabled === false) optParts.push('shadows: false');
-        const effectiveToneMapping = info?.toneMapping ?? (alphaEnabled === true ? 'none' : null);
-        if (effectiveToneMapping) optParts.push(`environment: { toneMapping: '${effectiveToneMapping}' }`);
+        const ecoPostFx = ctx.ecosystemPostFx ?? null;
+        if (ecoPostFx?.ssao === 'true') optParts.push('ssao: true');
+        const effectiveToneMapping = info?.toneMapping ?? (ecoPostFx?.toneMapping ? ecoPostFx.toneMapping.replace(/^['"]|['"]$/g, '') : null) ?? (alphaEnabled === true ? 'none' : null);
+        const envParts = [];
+        if (effectiveToneMapping) envParts.push(`toneMapping: '${effectiveToneMapping}'`);
+        if (info?.shadowAutoUpdate != null) envParts.push(`shadowAutoUpdate: ${info.shadowAutoUpdate}`);
+        if (ecoPostFx?.environment) {
+          for (const [k, v] of Object.entries(ecoPostFx.environment)) {
+            if (k === 'toneMapping' && effectiveToneMapping) continue;
+            envParts.push(`${k}: ${v}`);
+          }
+        }
+        if (envParts.length > 0) optParts.push(`environment: { ${envParts.join(', ')} }`);
+        if (ecoPostFx?.postFx && Object.keys(ecoPostFx.postFx).length > 0) {
+          const pfxEntries = Object.entries(ecoPostFx.postFx).map(([k, v]) => `${k}: ${v}`);
+          optParts.push(`postFx: { ${pfxEntries.join(', ')} }`);
+        }
         const camVar = camMatch?.name ?? null;
         if (camVar) optParts.push(`camera: ${camVar}`);
         if (info?.tickFnText) {

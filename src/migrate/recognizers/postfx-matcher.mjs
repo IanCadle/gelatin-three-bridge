@@ -7,12 +7,21 @@ import { createPassDagNode, createWorkItem } from '../ir/schema.mjs';
 
 const STANDARD_COMPOSER_PASS_MAP = new Map([
   ['RenderPass', { stage: 'main', option: null }],
+  ['EffectPass', { stage: 'postfx', option: 'mountViewer native HDR post-FX' }],
   ['UnrealBloomPass', { stage: 'bloom', option: 'environment.bloomStrength' }],
+  ['BloomEffect', { stage: 'bloom', option: 'environment.bloomStrength' }],
   ['SSAOPass', { stage: 'ssao', option: 'ssao: true' }],
+  ['SSAOEffect', { stage: 'ssao', option: 'ssao: true' }],
   ['GTAOPass', { stage: 'ssao', option: 'ssao: true' }],
+  ['N8AOPostPass', { stage: 'ssao', option: 'ssao: true' }],
+  ['N8AOEffect', { stage: 'ssao', option: 'ssao: true' }],
   ['SSRPass', { stage: 'ssr', option: 'ssr: true' }],
   ['TAARenderPass', { stage: 'taa', option: 'taa: true' }],
   ['OutputPass', { stage: 'tonemap', option: "environment.toneMapping: 'agx'" }],
+  ['ToneMappingEffect', { stage: 'tonemap', option: "environment.toneMapping: 'agx'" }],
+  ['VignetteEffect', { stage: 'vignette', option: 'environment.vignette' }],
+  ['ChromaticAberrationEffect', { stage: 'lens', option: 'postFx.chromaticAberration' }],
+  ['DepthOfFieldEffect', { stage: 'dof', option: 'postFx.depthOfField' }],
   ['SMAAPass', { stage: 'aa', option: 'taa: true' }],
 ]);
 
