@@ -10,7 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   decodePNG,
   DEFAULT_GATE3_THRESHOLDS,
+  DEFAULT_NATIVE_CINEMA_THRESHOLDS,
   evaluateVisualParity,
+  evaluateNativeCinemaOracle,
   computeMotionDelta,
   renderComparisonPng,
   summarizeTimingSamples,
@@ -19,13 +21,22 @@ import {
   evaluateAuditGate,
   evaluateHonestPerformance,
 } from './verify-metrics.mjs';
+import { lintNativePurity, measureDirBrotliBytes } from '../src/migrate/ir/purity-linter.mjs';
+import { validateMigrateIr } from '../src/migrate/ir/schema.mjs';
 
 export {
+  DEFAULT_GATE3_THRESHOLDS,
+  DEFAULT_NATIVE_CINEMA_THRESHOLDS,
+  evaluateVisualParity,
+  evaluateNativeCinemaOracle,
   summarizeTimingSamples,
   countIntervalsOver,
   classifyAuditErrors,
   evaluateAuditGate,
   evaluateHonestPerformance,
+  lintNativePurity,
+  measureDirBrotliBytes,
+  validateMigrateIr,
 };
 
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -115,6 +126,32 @@ export function buildGate1ProvenanceScript({ role = 'candidate', allowedThreePat
           }
         } catch {}
         return [...leaks];
+      },
+      detectNativeRuntimePurity() {
+        const bridgeRe = /(?:@gelatin[\\\\/]three-bridge|gelatin-three-bridge)/i;
+        const bridgeUrls = new Set();
+        try {
+          if (typeof performance !== 'undefined' && performance.getEntriesByType) {
+            for (const ent of performance.getEntriesByType('resource')) {
+              const name = String(ent.name || '');
+              if (bridgeRe.test(name)) bridgeUrls.add(name);
+            }
+          }
+        } catch {}
+        try {
+          if (typeof document !== 'undefined' && document.scripts) {
+            for (const s of document.scripts) {
+              const src = String(s.src || '');
+              if (src && bridgeRe.test(src)) bridgeUrls.add(src);
+            }
+          }
+        } catch {}
+        return {
+          hasWindowThree: typeof globalThis.THREE !== 'undefined',
+          hasWindowBridge: typeof globalThis.__GELATIN_BRIDGE__ !== 'undefined' || typeof globalThis.__GELATIN_BRIDGE_TELEMETRY__ !== 'undefined',
+          bridgeUrls: [...bridgeUrls],
+          stockThreeUrls: prov.detectStockThreeLeaks(),
+        };
       },
     };
     globalThis.__GELATIN_VERIFY_PROVENANCE__ = prov;
@@ -347,6 +384,147 @@ export function evaluateGate1Provenance(provenance, telemetry) {
     unownedGpuContexts,
     contextCount: contexts.length,
     drawCallBreakdown: breakdown,
+  };
+}
+
+// ============================================================================
+// 1B. Gate 0 (Native Purity), Gate B (Native Pipeline Telemetry) & Gate 5 Bundle Hygiene
+// ============================================================================
+
+/**
+ * Evaluate Gate 0 — Native Purity & Anti-Mini-Shim Attestation (`--mode migrate`).
+ * Combines static AST/dependency/dist `lintNativePurity` results with optional runtime browser purity checks.
+ */
+export function evaluateGate0NativePurity({ staticPurity = null, runtimePurity = null } = {}) {
+  const staticViolations = staticPurity?.violations ?? [];
+  const hasStatic = Boolean(staticPurity);
+  const hasRuntime = Boolean(runtimePurity);
+
+  const checks = {
+    staticPurityPass: hasStatic ? Boolean(staticPurity.pass && staticViolations.length === 0) : true,
+    windowThreeUndefined: hasRuntime ? !runtimePurity.hasWindowThree : true,
+    windowBridgeUndefined: hasRuntime ? !runtimePurity.hasWindowBridge : true,
+    zeroBridgeNetworkLoads: hasRuntime ? (runtimePurity.bridgeUrls?.length ?? 0) === 0 : true,
+    zeroStockThreeNetworkLoads: hasRuntime ? (runtimePurity.stockThreeUrls?.length ?? 0) === 0 : true,
+  };
+  const missedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+  return {
+    pass: missedChecks.length === 0 && (hasStatic || hasRuntime),
+    checks,
+    missedChecks,
+    staticViolationCount: staticViolations.length,
+    staticByRule: staticPurity?.byRule ?? {},
+    violations: staticViolations,
+    runtimePurity: runtimePurity ?? null,
+    distStats: staticPurity?.distStats ?? null,
+    tsSuppressions: staticPurity?.tsSuppressions ?? [],
+  };
+}
+
+/**
+ * Evaluate Gate B — Native Gelatin Pipeline Telemetry Attestation (`--mode migrate`).
+ * Hard-fails on non-WebGPU backend, deviceLost, ANY bridge shim draws (`glslBridge`, `tslShim`, `syncBake`),
+ * viewer `loadErrors`, or exceeding per-repo render/compute pass or draw-call batch budgets.
+ */
+export function evaluateGateBNativeTelemetry(telemetry, budgets = {}) {
+  const {
+    maxPasses = Infinity,
+    maxDrawCalls = Infinity,
+    requireWebGpu = true,
+    maxShimDraws = 0,
+  } = budgets;
+
+  const backend = telemetry?.backend ?? telemetry?.activeBackend ?? null;
+  const deviceLost = Boolean(telemetry?.deviceLost);
+  const dc = (telemetry?.drawCalls && typeof telemetry.drawCalls === 'object') ? telemetry.drawCalls : {};
+  const glslBridge = Number(telemetry?.glslBridge ?? dc.glslBridge ?? 0);
+  const tslShim = Number(telemetry?.tslShim ?? telemetry?.tsl ?? dc.tsl ?? 0);
+  const syncBake = Number(telemetry?.syncBake ?? dc.syncBake ?? 0);
+
+  const passCount = Number.isFinite(telemetry?.passCount)
+    ? telemetry.passCount
+    : (Number.isFinite(telemetry?.renderPasses) || Number.isFinite(telemetry?.computePasses)
+        ? Number(telemetry?.renderPasses ?? 0) + Number(telemetry?.computePasses ?? 0)
+        : null);
+
+  const totalDrawCalls = Number.isFinite(telemetry?.totalDrawCalls)
+    ? telemetry.totalDrawCalls
+    : (Number.isFinite(telemetry?.drawCalls)
+        ? telemetry.drawCalls
+        : (Number.isFinite(dc.total) ? dc.total : null));
+
+  const loadErrors = Array.isArray(telemetry?.loadErrors) ? telemetry.loadErrors : [];
+
+  const checks = {
+    backendIsWebGpu: !requireWebGpu || backend === 'webgpu' || backend === 'gelatin-webgpu',
+    deviceNotLost: !deviceLost,
+    zeroGlslBridgeDraws: glslBridge <= maxShimDraws,
+    zeroTslShimDraws: tslShim <= maxShimDraws,
+    zeroSyncBakeDraws: syncBake <= maxShimDraws,
+    zeroLoadErrors: loadErrors.length === 0,
+    passBudgetMet: !Number.isFinite(maxPasses) || (passCount !== null && passCount <= maxPasses),
+    drawCallBudgetMet: !Number.isFinite(maxDrawCalls) || (totalDrawCalls !== null && totalDrawCalls <= maxDrawCalls),
+  };
+  const missedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+
+  return {
+    pass: Boolean(telemetry) && missedChecks.length === 0,
+    checks,
+    missedChecks,
+    summary: {
+      backend,
+      deviceLost,
+      glslBridge,
+      tslShim,
+      syncBake,
+      passCount,
+      renderPasses: telemetry?.renderPasses ?? null,
+      computePasses: telemetry?.computePasses ?? null,
+      totalDrawCalls,
+      loadErrorCount: loadErrors.length,
+    },
+    budgets: {
+      maxPasses: Number.isFinite(maxPasses) ? maxPasses : null,
+      maxDrawCalls: Number.isFinite(maxDrawCalls) ? maxDrawCalls : null,
+      requireWebGpu,
+      maxShimDraws,
+    },
+  };
+}
+
+/**
+ * Evaluate Gate 5 — Code Maintainability & Bundle Hygiene (`--mode migrate`).
+ * Enforces zero migrator-injected `@ts-ignore` / `@ts-expect-error` directives and compares
+ * candidate `dist/` Brotli-11 footprint against upstream reference `dist/` when available.
+ */
+export function evaluateGate5BundleMaintainability({
+  purityReport = null,
+  tsSuppressions = purityReport?.tsSuppressions ?? [],
+  maxTsSuppressions = 0,
+  refDistBrotliBytes = null,
+  candDistBrotliBytes = purityReport?.distStats?.exists ? purityReport.distStats.brotliBytes : null,
+  maxBundleRatio = 1.0,
+} = {}) {
+  const supCount = Array.isArray(tsSuppressions) ? tsSuppressions.length : 0;
+  const hasSizeComparison = Number.isFinite(refDistBrotliBytes) && refDistBrotliBytes > 0 && Number.isFinite(candDistBrotliBytes) && candDistBrotliBytes >= 0;
+  const bundleSizeRatio = hasSizeComparison ? +(candDistBrotliBytes / refDistBrotliBytes).toFixed(3) : null;
+  const deltaBytes = hasSizeComparison ? (candDistBrotliBytes - refDistBrotliBytes) : null;
+
+  const checks = {
+    zeroMigratorTsSuppressions: supCount <= maxTsSuppressions,
+    bundleSizeWithinReference: !hasSizeComparison || bundleSizeRatio <= maxBundleRatio,
+  };
+  const missedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+  return {
+    pass: missedChecks.length === 0,
+    checks,
+    missedChecks,
+    tsSuppressionsCount: supCount,
+    tsSuppressions: Array.isArray(tsSuppressions) ? tsSuppressions : [],
+    refDistBrotliBytes: hasSizeComparison ? refDistBrotliBytes : null,
+    candDistBrotliBytes: Number.isFinite(candDistBrotliBytes) ? candDistBrotliBytes : null,
+    deltaBytes,
+    bundleSizeRatio,
   };
 }
 
@@ -1113,6 +1291,9 @@ async function openVerifySession({
 
 const INSPECT_EXPR = `(() => {
   const tel = globalThis.__GELATIN_BRIDGE_TELEMETRY__ || globalThis.__THREE_VERIFY_HOOK__ || null;
+  const nativeViewer = globalThis.__GELATIN_VIEWER__ || null;
+  const nativeTel = globalThis.__GELATIN_NATIVE_TELEMETRY__ || (typeof nativeViewer?.getTelemetry === 'function' ? nativeViewer.getTelemetry() : null) || null;
+  const nativeInspect = typeof nativeViewer?.inspect === 'function' ? nativeViewer.inspect() : null;
   const prov = globalThis.__GELATIN_VERIFY_PROVENANCE__ || null;
   const canvases = [...document.querySelectorAll('canvas')];
   const canvas = canvases.reduce((best, c) => {
@@ -1135,6 +1316,15 @@ const INSPECT_EXPR = `(() => {
       triangles: tel.triangles ?? struct?.drawnTriangles ?? null,
       totalDrawCalls: tel.totalDrawCalls ?? null,
     } : null,
+    nativeTelemetry: nativeTel ? {
+      ...nativeTel,
+      backend: nativeTel.backend ?? nativeViewer?.backend ?? null,
+      loadErrors: nativeTel.loadErrors ?? nativeInspect?.loadErrors ?? [],
+    } : (nativeViewer ? {
+      backend: nativeViewer.backend ?? null,
+      deviceLost: Boolean(nativeViewer.deviceLost),
+      loadErrors: nativeInspect?.loadErrors ?? [],
+    } : null),
     structural: struct,
     raycast5x5,
     boot,
@@ -1147,6 +1337,7 @@ const INSPECT_EXPR = `(() => {
       webgpuUncapturedErrors: prov.webgpuUncapturedErrors,
       gpuResources: prov.gpuResources,
       leakedStockThreeUrls: prov.detectStockThreeLeaks(),
+      nativeRuntimePurity: typeof prov.detectNativeRuntimePurity === 'function' ? prov.detectNativeRuntimePurity() : null,
     } : null,
   };
 })()`;
@@ -1338,13 +1529,22 @@ async function runAbbaSinglePass(url, role, label, {
 }
 
 /**
- * Execute the full 5-Gate Conversion Verification Suite against Reference (Three.js) vs Candidate (Gelatin).
+ * Execute the Conversion Verification Suite against Reference (Three.js) vs Candidate (Gelatin).
+ *  - `verifyMode: 'drop-in'` (default): 5-Gate runtime-bridge verification (100% backward-compatible).
+ *  - `verifyMode: 'migrate'`: 7-Gate native verification adding Gate 0 (Native Purity & Anti-Mini-Shim),
+ *    Gate B (Native Pipeline Telemetry & Pass Budgets), Dual-Oracle Gate 3 (`native-cinema` | `parity-1to1`),
+ *    and Gate 5 Bundle/Maintainability checks.
  */
 export async function verifyConvertedRepo({
   refUrl,
   candUrl,
   outDir = path.resolve(process.cwd(), 'verify-convert-out'),
-  mode = 'parity-1to1', // 'parity-1to1' | 'cinema'
+  verifyMode = 'drop-in', // 'drop-in' | 'migrate'
+  mode = 'parity-1to1',   // 'parity-1to1' | 'cinema' | 'native-cinema'
+  oracle = null,          // 'parity-1to1' | 'native-cinema' (defaults cleanly from mode/verifyMode)
+  candRepoDir = null,
+  refDistDir = null,
+  gateBBudgets = {},
   width = 1280,
   height = 720,
   cpu = false,
@@ -1365,14 +1565,21 @@ export async function verifyConvertedRepo({
   abbaPacedFrames = 120,
   skipGate4 = false,
   skipGate5 = false,
-  thresholds = DEFAULT_GATE3_THRESHOLDS,
+  thresholds = null,
 } = {}) {
   if (!refUrl || !candUrl) throw new Error('Both refUrl and candUrl are required.');
   fs.mkdirSync(outDir, { recursive: true });
 
-  const effectiveThresholds = mode === 'cinema'
-    ? { ...DEFAULT_GATE3_THRESHOLDS, ...thresholds, msSsimMin: 0.70, medianDeltaEMax: 99, tileP5SsimMin: 0.60, tileMinSsimMin: 0.30, edgeIoUMin: 0.90 }
-    : { ...DEFAULT_GATE3_THRESHOLDS, ...thresholds };
+  const resolvedOracle = oracle ?? (mode === 'native-cinema' ? 'native-cinema' : 'parity-1to1');
+  const effectiveThresholds = resolvedOracle === 'native-cinema'
+    ? { oracle: 'native-cinema', ...DEFAULT_NATIVE_CINEMA_THRESHOLDS, ...(thresholds ?? {}) }
+    : (mode === 'cinema'
+        ? { ...DEFAULT_GATE3_THRESHOLDS, ...(thresholds ?? {}), msSsimMin: 0.70, medianDeltaEMax: 99, tileP5SsimMin: 0.60, tileMinSsimMin: 0.30, edgeIoUMin: 0.90 }
+        : { ...DEFAULT_GATE3_THRESHOLDS, ...(thresholds ?? {}) });
+
+  const staticPurity = (verifyMode === 'migrate' && candRepoDir)
+    ? await lintNativePurity(candRepoDir)
+    : null;
 
   const captureOpts = {
     width, height, cpu, readyExpr, timeoutMs, seed, dtMs,
@@ -1383,8 +1590,31 @@ export async function verifyConvertedRepo({
   const refRun = await captureCheckpointSession(refUrl, 'reference', captureOpts);
   const candRun = await captureCheckpointSession(candUrl, 'candidate', captureOpts);
 
+  // Gate 0 (migrate mode): Native Purity & Anti-Mini-Shim
+  const gate0 = verifyMode === 'migrate'
+    ? evaluateGate0NativePurity({
+        staticPurity,
+        runtimePurity: candRun.finalSnap.provenance?.nativeRuntimePurity ?? null,
+      })
+    : null;
+
   // Gate 1: Provenance & Anti-Fallback
-  const gate1 = evaluateGate1Provenance(candRun.finalSnap.provenance, candRun.finalSnap.telemetry);
+  const gate1 = verifyMode === 'migrate'
+    ? evaluateGate1Provenance(
+        candRun.finalSnap.provenance,
+        candRun.finalSnap.nativeTelemetry
+          ? { activeBackend: candRun.finalSnap.nativeTelemetry.backend === 'webgpu' ? 'gelatin-webgpu' : candRun.finalSnap.nativeTelemetry.backend }
+          : candRun.finalSnap.telemetry,
+      )
+    : evaluateGate1Provenance(candRun.finalSnap.provenance, candRun.finalSnap.telemetry);
+
+  // Gate B (migrate mode): Native Pipeline Telemetry & Pass/Draw Budgets
+  const gateB = verifyMode === 'migrate'
+    ? evaluateGateBNativeTelemetry(
+        candRun.finalSnap.nativeTelemetry ?? candRun.finalSnap.telemetry,
+        gateBBudgets,
+      )
+    : null;
 
   // Gate 2: Lockstep Determinism & Startup Stalls
   const gate2 = {
@@ -1512,13 +1742,36 @@ export async function verifyConvertedRepo({
     gate5 = { skipped: false, ...aggregateAbbaReceipt(runs) };
   }
 
+  const bundleMaintainability = verifyMode === 'migrate'
+    ? evaluateGate5BundleMaintainability({
+        purityReport: staticPurity,
+        refDistBrotliBytes: refDistDir ? measureDirBrotliBytes(refDistDir).brotliBytes : null,
+      })
+    : null;
+
+  if (bundleMaintainability) {
+    gate5 = {
+      ...gate5,
+      bundleMaintainability,
+      pass: Boolean(gate5.pass && bundleMaintainability.pass),
+    };
+  }
+
+  const allPass = verifyMode === 'migrate'
+    ? Boolean(gate0?.pass && gate1.pass && gateB?.pass && gate2.pass && gate3.pass && gate4.pass && gate5.pass)
+    : Boolean(gate1.pass && gate2.pass && gate3.pass && gate4.pass && gate5.pass);
+
   const report = {
-    verdict: (gate1.pass && gate2.pass && gate3.pass && gate4.pass && gate5.pass) ? 'PASS' : 'FAIL',
+    verdict: allPass ? 'PASS' : 'FAIL',
     timestamp: new Date().toISOString(),
     refUrl,
     candUrl,
+    verifyMode,
     mode,
-    gates: { gate1, gate2, gate3, gate4, gate5 },
+    oracle: resolvedOracle,
+    gates: verifyMode === 'migrate'
+      ? { gate0, gate1, gateB, gate2, gate3, gate4, gate5 }
+      : { gate1, gate2, gate3, gate4, gate5 },
   };
   const reportPath = path.join(outDir, 'verify-convert-report.json');
   fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
@@ -1532,7 +1785,9 @@ export async function verifyConvertedRepo({
 function parseCliArgs(argv) {
   const opts = {
     refUrl: null, candUrl: null, outDir: path.resolve(process.cwd(), 'verify-convert-out'),
-    mode: 'parity-1to1', width: 1280, height: 720, cpu: false,
+    verifyMode: 'drop-in', mode: 'parity-1to1', oracle: null,
+    candRepoDir: null, refDistDir: null, maxPasses: null, maxDrawCalls: null,
+    width: 1280, height: 720, cpu: false,
     skipGate4: false, skipGate5: false, abbaFrames: 120, hotkeys: ['KeyW', 'KeyD'], help: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -1541,7 +1796,13 @@ function parseCliArgs(argv) {
     else if (a === '--ref-url' && argv[i + 1]) opts.refUrl = argv[++i];
     else if (a === '--cand-url' && argv[i + 1]) opts.candUrl = argv[++i];
     else if (a === '--out' && argv[i + 1]) opts.outDir = path.resolve(argv[++i]);
+    else if (a === '--verify-mode' && argv[i + 1]) opts.verifyMode = argv[++i];
     else if (a === '--mode' && argv[i + 1]) opts.mode = argv[++i];
+    else if (a === '--oracle' && argv[i + 1]) opts.oracle = argv[++i];
+    else if (a === '--cand-repo' && argv[i + 1]) opts.candRepoDir = path.resolve(argv[++i]);
+    else if (a === '--ref-dist' && argv[i + 1]) opts.refDistDir = path.resolve(argv[++i]);
+    else if (a === '--max-passes' && argv[i + 1]) opts.maxPasses = Number(argv[++i]);
+    else if (a === '--max-draw-calls' && argv[i + 1]) opts.maxDrawCalls = Number(argv[++i]);
     else if (a === '--width' && argv[i + 1]) opts.width = Number(argv[++i]);
     else if (a === '--height' && argv[i + 1]) opts.height = Number(argv[++i]);
     else if (a === '--abba-frames' && argv[i + 1]) opts.abbaFrames = Number(argv[++i]);
@@ -1560,24 +1821,39 @@ async function main() {
       `Usage: gelatin-verify-convert --ref-url <three-url> --cand-url <gelatin-url> [options]`,
       ``,
       `Options:`,
-      `  --out <dir>           Output directory for diff PNGs & JSON report (default: ./verify-convert-out)`,
-      `  --mode <mode>         parity-1to1 (default) | cinema`,
-      `  --width <px>          Viewport width (default: 1280)`,
-      `  --height <px>         Viewport height (default: 720)`,
-      `  --hotkeys <csv>       Comma-separated KeyboardEvent.code list for Gate 4 (default: KeyW,KeyD)`,
-      `  --abba-frames <n>     Measurement frames per ABBA pass (default: 120)`,
-      `  --cpu                 Software WebGPU/WebGL mode`,
-      `  --skip-gate4          Skip interactive behavioral replay`,
-      `  --skip-gate5          Skip ABBA hardware GPU timing pass`,
+      `  --out <dir>              Output directory for diff PNGs & JSON report (default: ./verify-convert-out)`,
+      `  --verify-mode <mode>     drop-in (default, 5-Gate) | migrate (7-Gate native purity + telemetry)`,
+      `  --mode <mode>            parity-1to1 (default) | cinema | native-cinema`,
+      `  --oracle <oracle>        parity-1to1 | native-cinema`,
+      `  --cand-repo <dir>        Migrated candidate repository directory (for Gate 0 static purity)`,
+      `  --ref-dist <dir>         Reference Three.js dist/ directory (for Gate 5 Brotli bundle comparison)`,
+      `  --max-passes <n>         Gate B render+compute pass budget (migrate mode)`,
+      `  --max-draw-calls <n>     Gate B draw-call batch budget (migrate mode)`,
+      `  --width <px>             Viewport width (default: 1280)`,
+      `  --height <px>            Viewport height (default: 720)`,
+      `  --hotkeys <csv>          Comma-separated KeyboardEvent.code list for Gate 4 (default: KeyW,KeyD)`,
+      `  --abba-frames <n>        Measurement frames per ABBA pass (default: 120)`,
+      `  --cpu                    Software WebGPU/WebGL mode`,
+      `  --skip-gate4             Skip interactive behavioral replay`,
+      `  --skip-gate5             Skip ABBA hardware GPU timing pass`,
     ].join('\n'));
     process.exit(opts.help ? 0 : 1);
   }
+
+  const gateBBudgets = {};
+  if (Number.isFinite(opts.maxPasses)) gateBBudgets.maxPasses = opts.maxPasses;
+  if (Number.isFinite(opts.maxDrawCalls)) gateBBudgets.maxDrawCalls = opts.maxDrawCalls;
 
   const { report, reportPath } = await verifyConvertedRepo({
     refUrl: opts.refUrl,
     candUrl: opts.candUrl,
     outDir: opts.outDir,
+    verifyMode: opts.verifyMode,
     mode: opts.mode,
+    oracle: opts.oracle,
+    candRepoDir: opts.candRepoDir,
+    refDistDir: opts.refDistDir,
+    gateBBudgets,
     width: opts.width,
     height: opts.height,
     cpu: opts.cpu,
@@ -1588,8 +1864,11 @@ async function main() {
   });
 
   const g = report.gates;
-  console.log(`\n=== Gelatin 5-Gate Conversion Verification: ${report.verdict} ===`);
+  const gateCountLabel = report.verifyMode === 'migrate' ? '7-Gate Native' : '5-Gate Conversion';
+  console.log(`\n=== Gelatin ${gateCountLabel} Verification: ${report.verdict} ===`);
+  if (g.gate0) console.log(`  Gate 0 (Native Purity): ${g.gate0.pass ? 'PASS' : 'FAIL'} (staticViolations=${g.gate0.staticViolationCount}, window.THREE=${g.gate0.runtimePurity?.hasWindowThree ?? '?'})`);
   console.log(`  Gate 1 (Provenance):    ${g.gate1.pass ? 'PASS' : 'FAIL'} (backend=${g.gate1.activeBackend}, stockThreeLeaks=${g.gate1.leakedStockThree.length})`);
+  if (g.gateB) console.log(`  Gate B (Native Telem):  ${g.gateB.pass ? 'PASS' : 'FAIL'} (backend=${g.gateB.summary.backend}, passes=${g.gateB.summary.passCount ?? '?'}, draws=${g.gateB.summary.totalDrawCalls ?? '?'}, shims=${g.gateB.summary.glslBridge + g.gateB.summary.tslShim})`);
   console.log(`  Gate 2 (Lockstep):      ${g.gate2.pass ? 'PASS' : 'FAIL'} (coldBoot=${g.gate2.candidate?.coldBootMs ?? '?'}ms, maxGap=${g.gate2.candidate?.maxStartupGapMs ?? '?'}ms)`);
   console.log(`  Gate 3 (Visual+Struct): ${g.gate3.pass ? 'PASS' : 'FAIL'} (${g.gate3.frames.map((f) => `${f.label}:SSIM=${f.visual.msSsim},dE=${f.visual.deltaE.median},tileP5=${f.visual.tileGrid.p5},edge=${f.visual.edge.edgeIoU}`).join(' | ')})`);
   console.log(`  Gate 4 (Interactive):   ${g.gate4.skipped ? 'SKIPPED' : (g.gate4.pass ? 'PASS' : 'FAIL')}`);

@@ -1,6 +1,6 @@
 # `@gelatin/three-bridge`
 
-Zero-overhead, drop-in **Three.js r187 → Gelatin WebGPU** runtime bridge, shader compiler, and 5-Gate verification harness. Run unmodified real-world Three.js WebGL2 / WebGPU / TSL apps 100% natively on **Gelatin WebGPU** with **zero stock Three.js bundled or executed at runtime**.
+Zero-overhead **Three.js r187 → Gelatin WebGPU** dual-mode conversion toolkit: a zero-edit **drop-in runtime bridge (`--mode drop-in`)**, a type-directed **source-to-source native `@gelatin/engine` compiler (`--mode migrate`)**, and a **5/7-Gate automated verification harness**. Run unmodified real-world Three.js WebGL2 / WebGPU / TSL apps natively on **Gelatin WebGPU**, or migrate them outright into 100% pure `@gelatin/engine` repositories with **zero `three` or `@gelatin/three-bridge` runtime dependencies**.
 
 ## 3-Layer + SIMD Architecture
 
@@ -14,14 +14,20 @@ Zero-overhead, drop-in **Three.js r187 → Gelatin WebGPU** runtime bridge, shad
    - Translates `three/tsl` node graphs and `MeshStandardNodeMaterial` / `MeshPhysicalNodeMaterial` / `WebGPURenderer` apps directly to baseline WebGPU 1.0 WGSL with zero Three.js runtime dependency.
 4. **SIMD128 Transform Kernel (`crates/gelatin-xform/`, `dist/gelatin_xform.wasm`, `src/xform-wasm.mjs`):**
    - `#![no_std]` WebAssembly SIMD128 scene-graph matrix hierarchy & world-transform batch evaluator (shipped pre-built in `dist/gelatin_xform.wasm`, zero Rust toolchain required for JS consumers).
-5. **5-Gate Automated Conversion & Verification CLIs (`cli/gelatin-convert.mjs`, `cli/gelatin-verify-convert.mjs`):**
-   - **`gelatin-convert`**: Scaffolds non-invasive Gelatin bridge configs without modifying upstream `src/*`.
-   - **`gelatin-verify-convert`**: Automated side-by-side live GPU verifier comparing stock Three.js against Gelatin WebGPU across 5 strict gates:
-     - **Gate 1 (Provenance):** Active backend `gelatin-webgpu`, `0` stock Three.js leaks, `0` unowned GPU contexts.
+5. **Dual-Mode Conversion & 7-Gate Verification CLIs (`cli/gelatin-convert.mjs`, `cli/gelatin-verify-convert.mjs`, `src/migrate/`):**
+   - **`gelatin-convert --mode drop-in`** *(default; alias `--mode alias`)*: Scaffolds non-invasive Gelatin bridge configs without modifying upstream `src/*`.
+   - **`gelatin-convert --mode migrate`** *(CLI-only TypeScript `TypeChecker`, `0 KB` runtime)*: True 3-tier source-to-source compiler rewriting Three.js repos into 100% pure, idiomatic `@gelatin/engine` code (`0` `three`, `0` `@types/three`, `0` `@gelatin/three-bridge`, `0` disguised mini-shims):
+     - **Tier 1:** Deterministic AST lowering for scene/viewer, cameras (`fov` deg → `fovY` rad), `vec3`/`mat4`/`quat`/Euler, exact sRGB-vs-linear `Color`, named geometries / zero-copy `MeshData`, PBR `MaterialInput` (`shadowCatcher: true`), Clustered Forward+ lights, static/dynamic `CompactScatter` (`updateScatter` + `RGB555` tint), glTF/animations, and picking/BVH raycasting.
+     - **Tier 2:** Automated `three/tsl` → `defineMaterial()` FieldGraph JS/TS lifting, ahead-of-time Rust `naga 31.0.1` GLSL → `.wgsl.mjs` emission (`0` runtime Naga, Reversed-Z + top-left UV normalization), and whole-program Pass-DAG recognizers collapsing FFT/PostFX/WBOIT/planar-mirror chains.
+     - **Tier 3:** Honest boundary emitting machine-verifiable `gelatin-migrate.ir.json` + `TODO_GELATIN_MIGRATE(<ID>)` markers that hard-fail Gate 0 until resolved natively.
+   - **`gelatin-verify-convert`**: Automated side-by-side live GPU verifier supporting **5-Gate `--verify-mode drop-in`** and **7-Gate `--verify-mode migrate`**:
+     - **Gate 0 (Native Purity — `migrate`):** AST + `package.json` + `dist/` + runtime check (`0` `three`/`@gelatin/three-bridge`, `0` disguised mini-shim classes, `0` unresolved `TODO_GELATIN_MIGRATE` markers, `window.THREE === undefined`).
+     - **Gate 1 (Provenance):** Active WebGPU backend, `0` stock Three.js leaks, `0` unowned GPU contexts.
+     - **Gate B (Native Telemetry — `migrate`):** Confirms `backend === 'webgpu'`, `0` bridge shim draws (`glslBridge === 0`, `tslShim === 0`), and enforces `--max-passes` & `--max-draw-calls` budgets.
      - **Gate 2 (Lockstep Boot & Determinism):** Deterministic stepped-clock boot settling, cold boot time, max frame startup gap.
-     - **Gate 3 (Visual + Structural Parity):** Multi-frame MS-SSIM (`>= 0.92`), CIEDE2000 median ΔE (`<= 3.0`), tile P5/min SSIM, edge IoU (`>= 0.90`), radiometry, and `0` console/WebGPU errors.
+     - **Gate 3 (Visual + Structural Parity):** Dual-oracle (`--oracle parity-1to1` or `--oracle native-cinema`) multi-frame MS-SSIM, CIEDE2000 median ΔE, tile P5/min SSIM, edge/silhouette IoU, quadrant radiometry, and `0` console/WebGPU errors.
      - **Gate 4 (Interactive Parity):** Orbit drag, keyboard/UI input, raycasting, viewport resize, and VRAM leak verification.
-     - **Gate 5 (ABBA Performance & Resource Hygiene):** Steady-state bind-group/texture allocation hygiene (`0`/frame), submit count, CPU/GPU frame timing, and live VRAM.
+     - **Gate 5 (ABBA Performance, Hygiene & Bundle):** Steady-state bind-group/texture allocation hygiene (`0`/frame), submit count, CPU/GPU frame timing, VRAM, and (in `migrate`) Brotli bundle & `@ts-ignore` checks.
 
 ## Verified 4-Repo Real-World GitHub Scorecard (RTX 3060)
 
@@ -59,11 +65,20 @@ export default defineConfig({
 });
 ```
 
+```bash
+# Dual-mode conversion CLI
+node cli/gelatin-convert.mjs --mode drop-in <three-repo>
+node cli/gelatin-convert.mjs --mode migrate --emit-ir --out <native-out-dir> <three-repo>
+
+# 7-Gate native verification (Gate 0 Purity + Gate B Telemetry + Gates 1-5)
+node cli/gelatin-verify-convert.mjs --verify-mode migrate --cand-repo <native-out-dir> --ref-url <three-url> --cand-url <gelatin-url> --out ./verify-out
+```
+
 ## Running Tests
 
 ```bash
-# Full Node unit & metric suite (48 tests, CPU-only)
-node --test test/*.test.mjs cli/verify-metrics.test.mjs
+# Full Node unit, metric & migration compiler suite (177 tests, CPU-only)
+node --test test/*.test.mjs cli/verify-metrics.test.mjs test/migrate/*.test.mjs
 
 # Rust WASM GLSL bridge unit tests
 cargo test --manifest-path crates/gelatin-glsl-bridge/Cargo.toml

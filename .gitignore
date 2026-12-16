@@ -1,5 +1,6 @@
 # Dependencies & third-party conversion benchmark repos
 node_modules/
+package-lock.json
 bench-repos/
 verify-convert-out/
 test/e2e-out/

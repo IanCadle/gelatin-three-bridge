@@ -545,6 +545,251 @@ export function computeSobelEdgeIoU(rgbaA, rgbaB, width, height, threshold = 24)
   };
 }
 
+/** Sobel gradient magnitude plane normalized to `[0, 255]`. */
+export function computeSobelGradientMagnitude(luma, w, h) {
+  const grad = new Float32Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    const r0 = (y - 1) * w, r1 = y * w, r2 = (y + 1) * w;
+    for (let x = 1; x < w - 1; x++) {
+      const gx = -luma[r0 + x - 1] + luma[r0 + x + 1] - 2 * luma[r1 + x - 1] + 2 * luma[r1 + x + 1] - luma[r2 + x - 1] + luma[r2 + x + 1];
+      const gy = -luma[r0 + x - 1] - 2 * luma[r0 + x] - luma[r0 + x + 1] + luma[r2 + x - 1] + 2 * luma[r2 + x] + luma[r2 + x + 1];
+      grad[r1 + x] = Math.min(255, Math.hypot(gx, gy) * 0.25);
+    }
+  }
+  return grad;
+}
+
+/**
+ * Structural Edge-Gradient SSIM for Dual-Oracle Gate 3 (`oracle: 'native-cinema'`).
+ * Normalizes each image's Sobel gradient magnitude plane by its own RMS energy so global
+ * exposure / AgX tone-curve upgrades remain invariant while geometric shifts, wrong FOV,
+ * flipped Y, or missing objects drop the score immediately.
+ */
+export function computeEdgeGradientSsim(rgbaA, rgbaB, width, height) {
+  const lA = rgbaToLuma(rgbaA, width, height);
+  const lB = rgbaToLuma(rgbaB, width, height);
+  const gA = computeSobelGradientMagnitude(lA, width, height);
+  const gB = computeSobelGradientMagnitude(lB, width, height);
+
+  const n = width * height;
+  let sqA = 0, sqB = 0;
+  for (let i = 0; i < n; i++) {
+    sqA += gA[i] * gA[i];
+    sqB += gB[i] * gB[i];
+  }
+  const rmsA = Math.sqrt(sqA / Math.max(1, n));
+  const rmsB = Math.sqrt(sqB / Math.max(1, n));
+  if (rmsA < 0.25 && rmsB < 0.25) return 1;
+  if (rmsA < 0.25 || rmsB < 0.25) return 0;
+
+  // Normalize gradient energy so pure contrast/tonemapping shifts stay aligned, while
+  // preserving true structural edge geometry across scales.
+  const normA = new Float32Array(n);
+  const normB = new Float32Array(n);
+  const scaleA = 32 / rmsA;
+  const scaleB = 32 / rmsB;
+  for (let i = 0; i < n; i++) {
+    normA[i] = Math.min(255, gA[i] * scaleA);
+    normB[i] = Math.min(255, gB[i] * scaleB);
+  }
+  const { ssim } = ssimComponentsPlane(normA, normB, width, height, 8);
+  return +Math.max(0, Math.min(1, ssim)).toFixed(5);
+}
+
+/**
+ * Geometric Silhouette IoU with 1px morphological tolerance for Dual-Oracle Gate 3 (`native-cinema`).
+ * Uses alpha mask when transparent, solid backdrop foreground mask when a uniform studio backdrop
+ * is detected around the image border, and Sobel structural edge-contour IoU on full-bleed worlds.
+ */
+export function computeSilhouetteIoU(rgbaA, rgbaB, width, height, { edgeThreshold = 24, backdropStdMax = 6, backdropDiffMin = 14 } = {}) {
+  const n = width * height;
+  const edgeRes = computeSobelEdgeIoU(rgbaA, rgbaB, width, height, edgeThreshold);
+
+  const maskIoUWith1pxTol = (mA, mB) => {
+    const dA = dilate3x3(mA, width, height);
+    const dB = dilate3x3(mB, width, height);
+    let cA = 0, cB = 0, hA = 0, hB = 0;
+    for (let i = 0; i < n; i++) {
+      if (mA[i]) { cA++; if (dB[i]) hA++; }
+      if (mB[i]) { cB++; if (dA[i]) hB++; }
+    }
+    if (cA === 0 && cB === 0) return 1;
+    if (cA === 0 || cB === 0) return 0;
+    const rec = hA / cA;
+    const prec = hB / cB;
+    const denom = prec + rec - prec * rec;
+    return denom > 0 ? +((prec * rec) / denom).toFixed(5) : 0;
+  };
+
+  // 1. Alpha transparency silhouette (e.g. Studio transparent canvas)
+  let hasAlphaA = false, hasAlphaB = false;
+  for (let i = 0; i < n; i++) {
+    if (rgbaA[i * 4 + 3] < 250) hasAlphaA = true;
+    if (rgbaB[i * 4 + 3] < 250) hasAlphaB = true;
+  }
+  if (hasAlphaA || hasAlphaB) {
+    const mA = new Uint8Array(n);
+    const mB = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      if (rgbaA[i * 4 + 3] >= 16) mA[i] = 1;
+      if (rgbaB[i * 4 + 3] >= 16) mB[i] = 1;
+    }
+    const fgMaskIoU = maskIoUWith1pxTol(mA, mB);
+    return { silhouetteIoU: fgMaskIoU, mode: 'alpha', fgMaskIoU, edgeIoU: edgeRes.edgeIoU };
+  }
+
+  // 2. Uniform border backdrop detection (studio/product viewport with solid clear color)
+  const borderStats = (rgba) => {
+    let rSum = 0, gSum = 0, bSum = 0, cnt = 0;
+    for (let x = 0; x < width; x++) {
+      for (const y of [0, height - 1]) {
+        const o = (y * width + x) * 4;
+        rSum += rgba[o]; gSum += rgba[o + 1]; bSum += rgba[o + 2]; cnt++;
+      }
+    }
+    for (let y = 1; y < height - 1; y++) {
+      for (const x of [0, width - 1]) {
+        const o = (y * width + x) * 4;
+        rSum += rgba[o]; gSum += rgba[o + 1]; bSum += rgba[o + 2]; cnt++;
+      }
+    }
+    const mr = rSum / cnt, mg = gSum / cnt, mb = bSum / cnt;
+    let varSum = 0;
+    for (let x = 0; x < width; x++) {
+      for (const y of [0, height - 1]) {
+        const o = (y * width + x) * 4;
+        varSum += (rgba[o] - mr) ** 2 + (rgba[o + 1] - mg) ** 2 + (rgba[o + 2] - mb) ** 2;
+      }
+    }
+    for (let y = 1; y < height - 1; y++) {
+      for (const x of [0, width - 1]) {
+        const o = (y * width + x) * 4;
+        varSum += (rgba[o] - mr) ** 2 + (rgba[o + 1] - mg) ** 2 + (rgba[o + 2] - mb) ** 2;
+      }
+    }
+    return { mr, mg, mb, std: Math.sqrt(varSum / (cnt * 3)) };
+  };
+  const bsA = borderStats(rgbaA);
+  const bsB = borderStats(rgbaB);
+  if (bsA.std <= backdropStdMax && bsB.std <= backdropStdMax) {
+    const mA = new Uint8Array(n);
+    const mB = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      const dA = Math.abs(rgbaA[o] - bsA.mr) + Math.abs(rgbaA[o + 1] - bsA.mg) + Math.abs(rgbaA[o + 2] - bsA.mb);
+      const dB = Math.abs(rgbaB[o] - bsB.mr) + Math.abs(rgbaB[o + 1] - bsB.mg) + Math.abs(rgbaB[o + 2] - bsB.mb);
+      if (dA >= backdropDiffMin * 3) mA[i] = 1;
+      if (dB >= backdropDiffMin * 3) mB[i] = 1;
+    }
+    const fgMaskIoU = maskIoUWith1pxTol(mA, mB);
+    return { silhouetteIoU: fgMaskIoU, mode: 'backdrop', fgMaskIoU, edgeIoU: edgeRes.edgeIoU };
+  }
+
+  // 3. Full-bleed world scene: structural contour overlap
+  return { silhouetteIoU: edgeRes.edgeIoU, mode: 'edge-contour', fgMaskIoU: null, edgeIoU: edgeRes.edgeIoU };
+}
+
+/**
+ * Per-quadrant radiometric & chromaticity sanity check + 16x16 black/clipped/NaN anomaly block detector.
+ */
+export function computeQuadrantRadiometry(rgbaA, rgbaB, width, height) {
+  const halfW = Math.max(1, width >> 1);
+  const halfH = Math.max(1, height >> 1);
+  const defs = [
+    { name: 'TL', x0: 0, y0: 0, x1: halfW, y1: halfH },
+    { name: 'TR', x0: halfW, y0: 0, x1: width, y1: halfH },
+    { name: 'BL', x0: 0, y0: halfH, x1: halfW, y1: height },
+    { name: 'BR', x0: halfW, y0: halfH, x1: width, y1: height },
+  ];
+
+  let maxLumaRelDelta = 0;
+  let maxChromaDelta = 0;
+  let nonFinitePixels = 0;
+  const quadrants = [];
+
+  for (const q of defs) {
+    let rA = 0, gA = 0, bA = 0, lA = 0;
+    let rB = 0, gB = 0, bB = 0, lB = 0;
+    let cnt = 0;
+    for (let y = q.y0; y < q.y1; y++) {
+      for (let x = q.x0; x < q.x1; x++) {
+        const o = (y * width + x) * 4;
+        const ar = rgbaA[o], ag = rgbaA[o + 1], ab = rgbaA[o + 2];
+        const br = rgbaB[o], bg = rgbaB[o + 1], bb = rgbaB[o + 2];
+        if (!Number.isFinite(br) || !Number.isFinite(bg) || !Number.isFinite(bb)) {
+          nonFinitePixels++;
+          continue;
+        }
+        rA += ar; gA += ag; bA += ab;
+        lA += 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
+        rB += br; gB += bg; bB += bb;
+        lB += 0.2126 * br + 0.7152 * bg + 0.0722 * bb;
+        cnt++;
+      }
+    }
+    const inv = 1 / Math.max(1, cnt);
+    const meanLumaRef = lA * inv;
+    const meanLumaCand = lB * inv;
+    const lumaRelDelta = Math.abs(meanLumaCand - meanLumaRef) / Math.max(meanLumaRef, 24);
+    const sumA = Math.max(1e-3, (rA + gA + bA) * inv);
+    const sumB = Math.max(1e-3, (rB + gB + bB) * inv);
+    const cRef = [(rA * inv) / sumA, (gA * inv) / sumA, (bA * inv) / sumA];
+    const cCand = [(rB * inv) / sumB, (gB * inv) / sumB, (bB * inv) / sumB];
+    const chromaDelta = Math.max(
+      Math.abs(cCand[0] - cRef[0]),
+      Math.abs(cCand[1] - cRef[1]),
+      Math.abs(cCand[2] - cRef[2]),
+    );
+    if (lumaRelDelta > maxLumaRelDelta) maxLumaRelDelta = lumaRelDelta;
+    if (chromaDelta > maxChromaDelta) maxChromaDelta = chromaDelta;
+    quadrants.push({
+      name: q.name,
+      meanLumaRef: +meanLumaRef.toFixed(2),
+      meanLumaCand: +meanLumaCand.toFixed(2),
+      lumaRelDelta: +lumaRelDelta.toFixed(4),
+      chromaDelta: +chromaDelta.toFixed(4),
+    });
+  }
+
+  // 16x16 block anomaly scan: catches missing/pure-black tile blocks or blown-out firefly blocks
+  const grid = 16;
+  let blackAnomalyBlocks = 0;
+  let clippedAnomalyBlocks = 0;
+  for (let gy = 0; gy < grid; gy++) {
+    const y0 = Math.floor((gy * height) / grid);
+    const y1 = Math.floor(((gy + 1) * height) / grid);
+    for (let gx = 0; gx < grid; gx++) {
+      const x0 = Math.floor((gx * width) / grid);
+      const x1 = Math.floor(((gx + 1) * width) / grid);
+      let refSum = 0, candSum = 0, candMax = 0, cnt = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const o = (y * width + x) * 4;
+          const lr = 0.2126 * rgbaA[o] + 0.7152 * rgbaA[o + 1] + 0.0722 * rgbaA[o + 2];
+          const lc = 0.2126 * rgbaB[o] + 0.7152 * rgbaB[o + 1] + 0.0722 * rgbaB[o + 2];
+          refSum += lr; candSum += lc;
+          if (lc > candMax) candMax = lc;
+          cnt++;
+        }
+      }
+      if (cnt === 0) continue;
+      const refMean = refSum / cnt;
+      const candMean = candSum / cnt;
+      if (candMax < 3 && refMean > 20) blackAnomalyBlocks++;
+      if (candMean > 250 && refMean < 200) clippedAnomalyBlocks++;
+    }
+  }
+
+  return {
+    quadrants,
+    maxLumaRelDelta: +maxLumaRelDelta.toFixed(4),
+    maxChromaDelta: +maxChromaDelta.toFixed(4),
+    blackAnomalyBlocks,
+    clippedAnomalyBlocks,
+    nonFinitePixels,
+  };
+}
+
 /** Radiometric health check for a single RGBA8 frame (catches pure-black, flat-blank, NaN/Inf floats). */
 export function analyzeRadiometry(rgba, width, height) {
   const n = width * height;
@@ -603,8 +848,69 @@ export const DEFAULT_GATE3_THRESHOLDS = Object.freeze({
   edgeIoUMin: 0.90,
 });
 
-/** Run all Carbon-audited Gate 3 visual oracles on a Reference vs Candidate RGBA pair. */
+export const DEFAULT_NATIVE_CINEMA_THRESHOLDS = Object.freeze({
+  edgeGradientSsimMin: 0.970,
+  silhouetteIoUMin: 0.985,
+  quadrantLumaRelDeltaMax: 0.12,
+  quadrantChromaDeltaMax: 0.12,
+  msSsimMin: 0.90,
+  maxBlackAnomalyBlocks: 0,
+  maxClippedAnomalyBlocks: 0,
+});
+
+/**
+ * Dual-Oracle Gate 3 (`oracle: 'native-cinema'`) evaluator for true native `--mode migrate` ports:
+ * Locks geometric/camera/silhouette fidelity via Edge-Gradient SSIM (`>= 0.970`) + Silhouette IoU (`>= 0.985`),
+ * per-quadrant radiometric/chromaticity bounds (`<= 12%`), zero black/clipped/NaN anomaly blocks, and
+ * perceptual MS-SSIM (`>= 0.90` default, configurable to `>= 0.96` on static architectural views).
+ */
+export function evaluateNativeCinemaOracle(refRgba, candRgba, width, height, thresholds = DEFAULT_NATIVE_CINEMA_THRESHOLDS) {
+  const t = { ...DEFAULT_NATIVE_CINEMA_THRESHOLDS, ...thresholds };
+  const msSsim = computeMsSsim(refRgba, candRgba, width, height);
+  const edgeGradientSsim = computeEdgeGradientSsim(refRgba, candRgba, width, height);
+  const silhouette = computeSilhouetteIoU(refRgba, candRgba, width, height);
+  const quadrants = computeQuadrantRadiometry(refRgba, candRgba, width, height);
+  const deltaE = computeDeltaE2000(refRgba, candRgba, width, height);
+  const tileGrid = computeTileGridSsim(refRgba, candRgba, width, height, 16, 16);
+  const refRad = analyzeRadiometry(refRgba, width, height);
+  const candRad = analyzeRadiometry(candRgba, width, height);
+
+  const checks = {
+    edgeGradientSsim: edgeGradientSsim >= t.edgeGradientSsimMin,
+    silhouetteIoU: silhouette.silhouetteIoU >= t.silhouetteIoUMin,
+    quadrantLuma: quadrants.maxLumaRelDelta <= t.quadrantLumaRelDeltaMax,
+    quadrantChroma: quadrants.maxChromaDelta <= t.quadrantChromaDeltaMax,
+    msSsim: msSsim >= t.msSsimMin,
+    zeroBlackBlocks: quadrants.blackAnomalyBlocks <= t.maxBlackAnomalyBlocks,
+    zeroClippedBlocks: quadrants.clippedAnomalyBlocks <= t.maxClippedAnomalyBlocks,
+    radiometry: !candRad.pureBlack && !candRad.flatBlank && candRad.nonFinitePixels === 0 && quadrants.nonFinitePixels === 0,
+  };
+  const missedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+
+  return {
+    pass: missedChecks.length === 0,
+    oracle: 'native-cinema',
+    thresholds: t,
+    checks,
+    missedChecks,
+    msSsim,
+    edgeGradientSsim,
+    silhouette,
+    quadrants,
+    deltaE: { mean: deltaE.mean, median: deltaE.median, p95: deltaE.p95, max: deltaE.max },
+    tileGrid: { grid: tileGrid.grid, min: tileGrid.min, p1: tileGrid.p1, p5: tileGrid.p5, median: tileGrid.median, worstTile: tileGrid.worstTile, worstTiles: tileGrid.worstTiles },
+    edge: { edgeIoU: silhouette.edgeIoU, silhouetteIoU: silhouette.silhouetteIoU, edgeGradientSsim },
+    radiometry: { ref: refRad, cand: candRad },
+    _deltaEMap: deltaE.map,
+  };
+}
+
+/** Run Carbon-audited Gate 3 visual oracles (`parity-1to1` default, or `native-cinema` via `thresholds.oracle`). */
 export function evaluateVisualParity(refRgba, candRgba, width, height, thresholds = DEFAULT_GATE3_THRESHOLDS) {
+  if (thresholds && thresholds.oracle === 'native-cinema') {
+    const { oracle: _o, ...rest } = thresholds;
+    return evaluateNativeCinemaOracle(refRgba, candRgba, width, height, rest);
+  }
   const t = { ...DEFAULT_GATE3_THRESHOLDS, ...thresholds };
   const msSsim = computeMsSsim(refRgba, candRgba, width, height);
   const deltaE = computeDeltaE2000(refRgba, candRgba, width, height);
@@ -625,6 +931,7 @@ export function evaluateVisualParity(refRgba, candRgba, width, height, threshold
 
   return {
     pass,
+    oracle: 'parity-1to1',
     thresholds: t,
     checks,
     msSsim,
@@ -804,9 +1111,9 @@ export function evaluateAuditGate({
   visual,
   errors = [],
   webgpuUncapturedErrors = [],
-  thresholds = DEFAULT_GATE3_THRESHOLDS,
+  oracle = visual?.oracle ?? 'parity-1to1',
+  thresholds = oracle === 'native-cinema' ? DEFAULT_NATIVE_CINEMA_THRESHOLDS : DEFAULT_GATE3_THRESHOLDS,
 } = {}) {
-  const t = { ...DEFAULT_GATE3_THRESHOLDS, ...thresholds };
   const mergedErrors = [
     ...(Array.isArray(errors) ? errors : []),
     ...(Array.isArray(webgpuUncapturedErrors) ? webgpuUncapturedErrors.map((e) => (
@@ -815,6 +1122,35 @@ export function evaluateAuditGate({
   ];
   const errSummary = classifyAuditErrors(mergedErrors);
 
+  if (oracle === 'native-cinema') {
+    const t = { ...DEFAULT_NATIVE_CINEMA_THRESHOLDS, ...thresholds };
+    const candRad = visual?.radiometry?.cand ?? null;
+    const radiometryOk = visual?.checks?.radiometry ?? Boolean(candRad && !candRad.pureBlack && !candRad.flatBlank && candRad.nonFinitePixels === 0);
+    const checks = {
+      edgeGradientSsim: (visual?.edgeGradientSsim ?? visual?.edge?.edgeGradientSsim ?? 0) >= t.edgeGradientSsimMin,
+      silhouetteIoU: (visual?.silhouette?.silhouetteIoU ?? visual?.edge?.silhouetteIoU ?? 0) >= t.silhouetteIoUMin,
+      quadrantLuma: (visual?.quadrants?.maxLumaRelDelta ?? Infinity) <= t.quadrantLumaRelDeltaMax,
+      quadrantChroma: (visual?.quadrants?.maxChromaDelta ?? Infinity) <= t.quadrantChromaDeltaMax,
+      msSsim: (visual?.msSsim ?? 0) >= t.msSsimMin,
+      zeroBlackBlocks: (visual?.quadrants?.blackAnomalyBlocks ?? 0) <= t.maxBlackAnomalyBlocks,
+      zeroClippedBlocks: (visual?.quadrants?.clippedAnomalyBlocks ?? 0) <= t.maxClippedAnomalyBlocks,
+      radiometry: radiometryOk,
+      zeroErrors: errSummary.zeroErrors,
+      zeroShaderErrors: errSummary.shaderErrorCount === 0,
+      zeroWebgpuErrors: errSummary.webgpuErrorCount === 0,
+    };
+    const missedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+    return {
+      pass: missedChecks.length === 0,
+      oracle: 'native-cinema',
+      checks,
+      missedChecks,
+      thresholds: t,
+      errorSummary: errSummary,
+    };
+  }
+
+  const t = { ...DEFAULT_GATE3_THRESHOLDS, ...thresholds };
   const msSsim = visual?.msSsim ?? 0;
   const medianDeltaE = visual?.deltaE?.median ?? Infinity;
   const tileP5 = visual?.tileGrid?.p5 ?? 0;
@@ -838,6 +1174,7 @@ export function evaluateAuditGate({
   const missedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
   return {
     pass: missedChecks.length === 0,
+    oracle: 'parity-1to1',
     checks,
     missedChecks,
     thresholds: t,
