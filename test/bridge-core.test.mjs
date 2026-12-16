@@ -915,11 +915,11 @@ describe('@gelatin/three-bridge C1 Core Suite', () => {
     assert.equal(r.info.render.drawCalls, 0);
     r.dispose();
 
-    // 6. vite-plugin server.fs.allow includes sibling bridge & Gelatin4 dirs for dev-mode WASM loading
+    // 6. vite-plugin server.fs.allow includes sibling bridge & Gelatin dirs for dev-mode WASM loading
     const vp = gelatinThreeBridgePlugin({ strictNoStockThree: true });
     const cfg = vp.config({ root: 'C:/tmp/fake-app' });
     assert.ok(Array.isArray(cfg.server?.fs?.allow) && cfg.server.fs.allow.length >= 3);
     assert.ok(cfg.server.fs.allow.some((p) => p.replaceAll('\\', '/').endsWith('gelatin-three-bridge')));
-    assert.ok(cfg.server.fs.allow.some((p) => p.replaceAll('\\', '/').endsWith('Gelatin4')));
+    assert.ok(cfg.server.fs.allow.some((p) => p.replaceAll('\\', '/').endsWith('Gelatin')));
   });
 });

@@ -1,6 +1,6 @@
 // `@gelatin/three-bridge/addons/libs/zstddec.module.mjs`
 // Drop-in replacement for `three/addons/libs/zstddec.module.js` (`ZSTDDecoder`).
-// Pure-JS synchronous RFC 8878 Zstandard frame decoder (ported from Gelatin 4 `src/gltf/basisu.mjs`)
+// Pure-JS synchronous RFC 8878 Zstandard frame decoder (ported from Gelatin `src/gltf/basisu.mjs`)
 // with zero external dependencies and zero WASM fetch overhead.
 
 const ZSTD_MAGIC = 0xfd2fb528;

@@ -1,6 +1,6 @@
 # `@gelatin/three-bridge`
 
-Zero-overhead, drop-in **Three.js r187 → Gelatin 4 WebGPU** runtime bridge, shader compiler, and 5-Gate verification harness. Run unmodified real-world Three.js WebGL2 / WebGPU / TSL apps 100% natively on **Gelatin 4 WebGPU** with **zero stock Three.js bundled or executed at runtime**.
+Zero-overhead, drop-in **Three.js r187 → Gelatin WebGPU** runtime bridge, shader compiler, and 5-Gate verification harness. Run unmodified real-world Three.js WebGL2 / WebGPU / TSL apps 100% natively on **Gelatin WebGPU** with **zero stock Three.js bundled or executed at runtime**.
 
 ## 3-Layer + SIMD Architecture
 

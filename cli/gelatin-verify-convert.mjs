@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // gelatin-verify-convert: Bulletproof 5-Gate Three.js -> Gelatin Conversion Verifier
 // Pure Node 22 ESM, zero external npm dependencies.
-// Orchestrates Reference (Three.js) vs Candidate (@gelatin/three-bridge) behind Gelatin4's GPU mutex.
+// Orchestrates Reference (Three.js) vs Candidate (@gelatin/three-bridge) behind Gelatin's GPU mutex.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,7 +29,7 @@ export {
 };
 
 const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_GELATIN_CHROME_HELPER = path.resolve(CLI_DIR, '../../Gelatin4/scripts/chrome.mjs');
+const DEFAULT_GELATIN_CHROME_HELPER = path.resolve(CLI_DIR, '../../Gelatin/scripts/chrome.mjs');
 
 async function loadChromeHelper() {
   const helperPath = process.env.GELATIN_CHROME_HELPER
@@ -70,7 +70,7 @@ function findChromeBinary() {
  *  - Captures uncaught errors, unhandled rejections, and WebGPU uncaptured errors
  *  - Detects stock `node_modules/three` or CDN Three.js script leaks
  */
-export function buildGate1ProvenanceScript({ role = 'candidate', allowedThreePattern = '(?:@gelatin[\\\\/]three-bridge[\\\\/]src|@gelatin[\\\\/]engine[\\\\/]src[\\\\/]gpu|gelatin-three-bridge[\\\\/]src|Gelatin4[\\\\/]src[\\\\/]gpu)' } = {}) {
+export function buildGate1ProvenanceScript({ role = 'candidate', allowedThreePattern = '(?:@gelatin[\\\\/]three-bridge[\\\\/]src|@gelatin[\\\\/]engine[\\\\/]src[\\\\/]gpu|gelatin-three-bridge[\\\\/]src|Gelatin[\\\\/]src[\\\\/]gpu)' } = {}) {
   const cfg = JSON.stringify({ role, allowedThreePattern });
   return `(() => {
     const CFG = ${cfg};
@@ -936,7 +936,7 @@ export function aggregateAbbaReceipt(runs) {
 }
 
 // ============================================================================
-// 4. CDP Browser Controller (Scoped Strictly Behind Gelatin4 GPU Mutex)
+// 4. CDP Browser Controller (Scoped Strictly Behind Gelatin GPU Mutex)
 // ============================================================================
 
 async function openVerifySession({

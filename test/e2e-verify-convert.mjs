@@ -10,11 +10,11 @@ import { createScene, geom } from '@gelatin/engine';
 import { exportGLB } from '@gelatin/engine/gltf';
 import { verifyConvertedRepo } from '../cli/gelatin-verify-convert.mjs';
 
-const CHROME_HELPER_URL = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../Gelatin4/scripts/chrome.mjs')).href;
+const CHROME_HELPER_URL = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../Gelatin/scripts/chrome.mjs')).href;
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_ROOT = path.resolve(THIS_DIR, '..');
-const GELATIN_ROOT = path.resolve(BRIDGE_ROOT, '../Gelatin4');
+const GELATIN_ROOT = path.resolve(BRIDGE_ROOT, '../Gelatin');
 const THREE_ROOT = path.join(GELATIN_ROOT, 'node_modules/three');
 const OUT_ROOT = path.join(THIS_DIR, 'e2e-out');
 
@@ -96,11 +96,11 @@ function buildHarnessHtml(appName, role) {
           'three/tsl': '/gelatin-three-bridge/src/tsl.mjs',
           'three/addons/': '/gelatin-three-bridge/src/addons/',
           'three/examples/jsm/': '/gelatin-three-bridge/src/addons/',
-          '@gelatin/engine': '/Gelatin4/src/index.mjs',
-          '@gelatin/engine/gpu': '/Gelatin4/src/gpu/index.mjs',
-          '@gelatin/engine/gltf': '/Gelatin4/src/gltf/index.mjs',
-          '@gelatin/engine/wasm': '/Gelatin4/src/wasm/index.mjs',
-          '@gelatin/engine/anim': '/Gelatin4/src/anim/index.mjs',
+          '@gelatin/engine': '/Gelatin/src/index.mjs',
+          '@gelatin/engine/gpu': '/Gelatin/src/gpu/index.mjs',
+          '@gelatin/engine/gltf': '/Gelatin/src/gltf/index.mjs',
+          '@gelatin/engine/wasm': '/Gelatin/src/wasm/index.mjs',
+          '@gelatin/engine/anim': '/Gelatin/src/anim/index.mjs',
         },
       };
 
@@ -253,11 +253,11 @@ function startStaticServer() {
         imports: {
           three: '/gelatin-three-bridge/src/index.mjs',
           'three/addons/': '/gelatin-three-bridge/src/addons/',
-          '@gelatin/engine': '/Gelatin4/src/index.mjs',
-          '@gelatin/engine/gpu': '/Gelatin4/src/gpu/index.mjs',
-          '@gelatin/engine/gltf': '/Gelatin4/src/gltf/index.mjs',
-          '@gelatin/engine/wasm': '/Gelatin4/src/wasm/index.mjs',
-          '@gelatin/engine/anim': '/Gelatin4/src/anim/index.mjs',
+          '@gelatin/engine': '/Gelatin/src/index.mjs',
+          '@gelatin/engine/gpu': '/Gelatin/src/gpu/index.mjs',
+          '@gelatin/engine/gltf': '/Gelatin/src/gltf/index.mjs',
+          '@gelatin/engine/wasm': '/Gelatin/src/wasm/index.mjs',
+          '@gelatin/engine/anim': '/Gelatin/src/anim/index.mjs',
         },
       };
       res.writeHead(200, { 'Content-Type': MIME['.html'] });
@@ -362,8 +362,8 @@ function startStaticServer() {
         const mjsAlt = path.join(BRIDGE_ROOT, `${rel.slice(0, -3)}.mjs`);
         if (fs.existsSync(mjsAlt)) filePath = mjsAlt;
       }
-    } else if (p.startsWith('/Gelatin4/')) {
-      filePath = path.join(GELATIN_ROOT, p.slice('/Gelatin4/'.length));
+    } else if (p.startsWith('/Gelatin/')) {
+      filePath = path.join(GELATIN_ROOT, p.slice('/Gelatin/'.length));
     }
 
     if (!filePath || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {

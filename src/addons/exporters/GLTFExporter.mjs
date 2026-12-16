@@ -196,7 +196,7 @@ export class GLTFExporter {
     try {
       const gScene = collectGelatinScene(input, options);
       const glbBytes = exportGLB(gScene, {
-        generator: 'Gelatin 4 Three-Bridge GLTFExporter',
+        generator: 'Gelatin Three-Bridge GLTFExporter',
         includeHidden: options.onlyVisible === false,
       });
       const result = options.binary

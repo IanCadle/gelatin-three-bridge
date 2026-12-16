@@ -561,7 +561,7 @@ test('addons/libs/zstddec.module.mjs: ZSTDDecoder decodes every mip level of rea
 
 test('addons/libs/fflate.module.mjs: zipSync/unzipSync, deflate/inflate, zlib/unzlib, gzip/gunzip cross-validated against node:zlib', () => {
   // UTF-8 round-trip (ASCII + CJK + emoji)
-  const sampleText = 'Gelatin4 @gelatin/three-bridge 東京ホーム 🌳 '.repeat(64);
+  const sampleText = 'Gelatin @gelatin/three-bridge 東京ホーム 🌳 '.repeat(64);
   const sampleBytes = strToU8(sampleText);
   assert.equal(strFromU8(sampleBytes), sampleText);
 

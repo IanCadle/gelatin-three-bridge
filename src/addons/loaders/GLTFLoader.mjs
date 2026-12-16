@@ -160,7 +160,7 @@ function convertG4AssetToThree(g4Asset, pendingBitmaps = null) {
     return new Skeleton(bones, ibms);
   });
 
-  // Detect multi-primitive glTF nodes emitted by Gelatin4 loadGLB as `${nodeName}_p${primIdx}`
+  // Detect multi-primitive glTF nodes emitted by Gelatin loadGLB as `${nodeName}_p${primIdx}`
   // so Three.js callers accessing `gltf.scene.children[0]` receive the complete node Group!
   const primCounts = new Map();
   for (const entry of g4Asset.objects ?? []) {

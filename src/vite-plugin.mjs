@@ -40,7 +40,7 @@ export function gelatinThreeBridgePlugin(options = {}) {
         userConfig?.root ? path.resolve(userConfig.root) : process.cwd(),
         process.cwd(),
         BRIDGE_DIR,
-        path.resolve(BRIDGE_DIR, '..', 'Gelatin4'),
+        path.resolve(BRIDGE_DIR, '..', 'Gelatin'),
       ].filter(Boolean)));
       return {
         server: {

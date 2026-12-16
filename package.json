@@ -12,7 +12,7 @@
     "gelatin-verify-convert": "./cli/gelatin-verify-convert.mjs"
   },
   "dependencies": {
-    "@gelatin/engine": "file:../Gelatin4"
+    "@gelatin/engine": "file:../Gelatin"
   },
   "exports": {
     ".": "./src/index.mjs",
