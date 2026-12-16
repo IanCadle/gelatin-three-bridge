@@ -411,6 +411,8 @@ export function isFastPathMaterial(mat) {
   if (!mat) return true;
   if (mat.isShaderMaterial || mat.isRawShaderMaterial || mat.isNodeMaterial || mat.isShadowMaterial) return false;
   if (mat._hasCustomOnBeforeCompile?.()) return false;
+  if (mat.depthTest === false) return false;
+  if ((mat.isLineBasicMaterial || mat.isPointsMaterial) && mat.transparent) return false;
   return true;
 }
 

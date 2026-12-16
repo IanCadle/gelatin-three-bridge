@@ -1,11 +1,22 @@
 // Bundler-safe ESM loader & zero-allocation UBO / SSBO vertex-pulling packers
 // for `crates/gelatin-glsl-bridge` (Rust/WASM Naga GLSL 100/300 -> WebGPU 1.0 WGSL compiler).
+import {
+  injectMissingColorSpaceHelpers,
+  preprocessGlslForNaga,
+  specializeSamplerParamFunctions,
+} from './glsl-preprocess.mjs';
+
+export {
+  injectMissingColorSpaceHelpers,
+  preprocessGlslForNaga,
+  specializeSamplerParamFunctions,
+};
 
 const WASM_URL = new URL('../dist/gelatin_glsl_bridge.wasm', import.meta.url);
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-export const GLSL_BRIDGE_CACHE_VERSION = 'g4-wgsl-v1';
+export const GLSL_BRIDGE_CACHE_VERSION = 'g4-wgsl-v2';
 const STORAGE_PREFIX = `${GLSL_BRIDGE_CACHE_VERSION}:`;
 const STORAGE_INDEX_KEY = `${GLSL_BRIDGE_CACHE_VERSION}:__index__`;
 const MAX_MEM_CACHE_ENTRIES = 256;
@@ -133,8 +144,8 @@ function prepareCompileRequest(request) {
       toJson: () => request,
     };
   }
-  const vertexGlsl = request?.vertexGlsl ?? '';
-  const fragmentGlsl = request?.fragmentGlsl ?? '';
+  const vertexGlsl = preprocessGlslForNaga(request?.vertexGlsl ?? '', request?.chunks);
+  const fragmentGlsl = preprocessGlslForNaga(request?.fragmentGlsl ?? '', request?.chunks);
   const usedChunkNames = request?.chunks ? collectUsedChunkNames(vertexGlsl, fragmentGlsl, request.chunks) : null;
   const st = hashState();
   hashFeedStr(st, vertexGlsl);

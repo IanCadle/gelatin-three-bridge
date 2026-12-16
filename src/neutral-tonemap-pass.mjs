@@ -90,12 +90,20 @@ export class NeutralToneMapPass {
         fragment: { module: mod, entryPoint: 'fs_main', targets: [{ format: fmt }] },
       });
       this._samp = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
-      this._ubo = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this._ubo = device.createBuffer({ label: 'g4-bridge-neutral-tm-ubo', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       this._w = 0;
       this._h = 0;
     }
     if (this._w !== w || this._h !== h || !this._scratch) {
-      try { this._scratch?.destroy(); } catch {}
+      const oldScratch = this._scratch;
+      if (oldScratch) {
+        const done = device?.queue?.onSubmittedWorkDone?.();
+        if (done && typeof done.then === 'function') {
+          done.then(() => { try { oldScratch.destroy(); } catch {} }, () => { try { oldScratch.destroy(); } catch {} });
+        } else {
+          try { oldScratch.destroy(); } catch {}
+        }
+      }
       this._w = w;
       this._h = h;
       this._scratch = device.createTexture({

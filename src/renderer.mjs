@@ -785,9 +785,11 @@ export class WebGLRenderer {
       }
 
       // Upload initial scene & HDRI cleanly if render() already ran before WebGPU finished booting!
+      // Mark `_g4SceneUploaded = true` BEFORE awaiting `g4.setScene()` so concurrent RAF renders
+      // cannot issue a duplicate `setScene()` while the first upload is still in flight.
       if (this._g4Scene) {
-        await g4.setScene(this._g4Scene);
         this._g4SceneUploaded = true;
+        await g4.setScene(this._g4Scene);
       }
       if (this._lastSwapScene?.environment) {
         const hdriSrc = this._lastSwapScene.environment.userData?._g4HdriSource ?? null;

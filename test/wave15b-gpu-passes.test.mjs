@@ -141,7 +141,7 @@ function makeMockDevice() {
 }
 
 describe('Wave 15B GPU Bridge Fixes & Optimizations', () => {
-  it('bumps _sharedFallbackGen on fallback VBO growth and never binds destroyed fallback buffers', () => {
+  it('bumps _sharedFallbackGen on fallback VBO growth and never binds destroyed fallback buffers', async () => {
     const { device } = makeMockDevice();
     const mgr = new CustomShaderManager(device, {});
     const g0 = mgr._sharedFallbackGen;
@@ -152,8 +152,10 @@ describe('Wave 15B GPU Bridge Fixes & Optimizations', () => {
     assert.notEqual(b1, b2);
     assert.ok(mgr._retiredRingBufs.includes(b1), 'previous shared fallback VBO must be deferred to _retiredRingBufs');
 
-    // Flushing with resetUbo destroys retired buffers cleanly while live ref points to b2
+    // Flushing with resetUbo defers destruction until queue.onSubmittedWorkDone() completes while live ref points to b2
     mgr._flushFrameEncoder(true);
+    assert.equal(b1.destroyed, false, 'retired fallback VBO must wait for queue.onSubmittedWorkDone() before destroy()');
+    await device.queue.onSubmittedWorkDone();
     assert.equal(b1.destroyed, true);
     assert.equal(b2.destroyed, false);
     assert.equal(mgr._sharedZeroVBuf, b2);

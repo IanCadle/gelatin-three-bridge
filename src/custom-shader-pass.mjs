@@ -670,7 +670,7 @@ export class CustomShaderManager {
     this._nextCid = 1;
     this._uboAlign = Math.max(256, device.limits?.minUniformBufferOffsetAlignment || 256);
     this._uboRingCap = 2 * 1024 * 1024; // 2 MiB shared dynamic UBO ring (8,192 x 256B draws/frame in 1 writeBuffer!)
-    this._uboRingBuf = device.createBuffer({ size: this._uboRingCap, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this._uboRingBuf = device.createBuffer({ label: 'g4-bridge-ubo-ring', size: this._uboRingCap, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this._uboRingBytes = new Uint8Array(this._uboRingCap);
     this._uboRingDv = new DataView(this._uboRingBytes.buffer);
     this._uboRingF32 = new Float32Array(this._uboRingBytes.buffer);
@@ -681,6 +681,7 @@ export class CustomShaderManager {
     this._uboRingGen = 1;
     this._sharedFallbackGen = 1;
     this._retiredRingBufs = [];
+    this._pendingRetireAfterSubmit = [];
     this._pendingClearRecs = new Set();
     this._readbackPool = new Map();
     this._overrideSunTex = null;
@@ -688,6 +689,35 @@ export class CustomShaderManager {
     this._overrideSunSize = 0;
     this._overrideSunMat = null;
     this._overrideSunBias = 0.0006;
+  }
+
+  /**
+   * Safely retire a GPU buffer/texture AFTER submitted GPU work completes (never destroys mid-frame
+   * while an open or in-flight CommandBuffer may still reference the resource!).
+   */
+  _retireGpuResource(res, immediate = false) {
+    if (!res || typeof res.destroy !== 'function') return;
+    if (immediate || this.disposed) {
+      try { res.destroy(); } catch {}
+      return;
+    }
+    if (this._frameEncoder) {
+      this._pendingRetireAfterSubmit.push(res);
+      return;
+    }
+    const q = this.device?.queue;
+    if (q && typeof q.onSubmittedWorkDone === 'function') {
+      try {
+        const done = q.onSubmittedWorkDone();
+        if (done && typeof done.then === 'function') {
+          done.then(() => { try { res.destroy(); } catch {} }, () => { try { res.destroy(); } catch {} });
+          return;
+        }
+      } catch {
+        /* fall through */
+      }
+    }
+    try { res.destroy(); } catch {}
   }
 
   _allocUboSlice(stride) {
@@ -700,7 +730,7 @@ export class CustomShaderManager {
       while (nextCap < end) nextCap *= 2;
       this._retiredRingBufs.push(this._uboRingBuf);
       this._uboRingCap = nextCap;
-      this._uboRingBuf = this.device.createBuffer({ size: nextCap, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this._uboRingBuf = this.device.createBuffer({ label: 'g4-bridge-ubo-ring', size: nextCap, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       const nextBytes = new Uint8Array(nextCap);
       nextBytes.set(this._uboRingBytes.subarray(0, this._uboRingCursor));
       this._uboRingBytes = nextBytes;
@@ -721,10 +751,12 @@ export class CustomShaderManager {
     if (canTs && !this._tsQuerySet) {
       this._tsQuerySet = this.device.createQuerySet({ type: 'timestamp', count: 2 });
       this._tsResolveBuf = this.device.createBuffer({
+        label: 'g4-bridge-ts-resolve',
         size: 16,
         usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
       });
       this._tsReadBuf = this.device.createBuffer({
+        label: 'g4-bridge-ts-readback',
         size: 16,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
@@ -781,13 +813,17 @@ export class CustomShaderManager {
       this._frameTsBeginWritten = false;
       this._frameTsEndWritten = false;
       this.device.queue.submit([enc.finish()]);
+      if (this._pendingRetireAfterSubmit.length > 0) {
+        const toRetire = this._pendingRetireAfterSubmit.splice(0);
+        for (const r of toRetire) this._retireGpuResource(r);
+      }
     }
     if (resetUbo) {
       this._uboRingCursor = 0;
       this._uboUploadedEnd = 0;
       if (this._retiredRingBufs.length > 0) {
-        for (const b of this._retiredRingBufs) { try { b?.destroy(); } catch {} }
-        this._retiredRingBufs.length = 0;
+        const retired = this._retiredRingBufs.splice(0);
+        for (const b of retired) this._retireGpuResource(b);
       }
     }
   }
@@ -798,7 +834,7 @@ export class CustomShaderManager {
       if (!this._sharedWhiteVBuf || this._sharedWhiteCap < need) {
         if (this._sharedWhiteVBuf) this._retiredRingBufs.push(this._sharedWhiteVBuf);
         this._sharedWhiteCap = need;
-        this._sharedWhiteVBuf = this.device.createBuffer({ size: need, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        this._sharedWhiteVBuf = this.device.createBuffer({ label: 'g4-bridge-shared-white-vbuf', size: need, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
         const f = new Float32Array(need >> 2);
         f.fill(1);
         this.device.queue.writeBuffer(this._sharedWhiteVBuf, 0, f);
@@ -810,7 +846,7 @@ export class CustomShaderManager {
       if (this._sharedZeroVBuf) this._retiredRingBufs.push(this._sharedZeroVBuf);
       this._sharedZeroCap = need;
       // WebGPU spec guarantees zero-initialized buffers -> ZERO CPU array alloc & ZERO writeBuffer upload!
-      this._sharedZeroVBuf = this.device.createBuffer({ size: need, usage: GPUBufferUsage.VERTEX });
+      this._sharedZeroVBuf = this.device.createBuffer({ label: 'g4-bridge-shared-zero-vbuf', size: need, usage: GPUBufferUsage.VERTEX });
       this._sharedFallbackGen++;
     }
     return this._sharedZeroVBuf;
@@ -888,8 +924,8 @@ export class CustomShaderManager {
   beginFrame(camera = null, sceneLightInfo = null, renderer = null) {
     if (this._frameEncoder) this._flushFrameEncoder(false);
     if (this._retiredRingBufs.length > 0) {
-      for (const b of this._retiredRingBufs) { try { b?.destroy(); } catch {} }
-      this._retiredRingBufs.length = 0;
+      const retired = this._retiredRingBufs.splice(0);
+      for (const b of retired) this._retireGpuResource(b);
     }
     this._opaqueFrameQueue.length = 0;
     this._transparentFrameQueue.length = 0;
@@ -1315,7 +1351,7 @@ export class CustomShaderManager {
         format: depthFormat,
         depthWriteEnabled: depthWrite,
         depthCompare,
-        ...(isDepthOnly && !compiled.isTsl && !compiled.isFlipY ? { depthBias: isRevDepth ? -1 : 1, depthBiasSlopeScale: isRevDepth ? -1.25 : 1.25 } : {}),
+        ...(isDepthOnly && topology === 'triangle-list' && !compiled.isTsl && !compiled.isFlipY ? { depthBias: isRevDepth ? -1 : 1, depthBiasSlopeScale: isRevDepth ? -1.25 : 1.25 } : {}),
       };
     }
     pipe = d.createRenderPipeline(desc);
@@ -1384,7 +1420,7 @@ export class CustomShaderManager {
         const uKey = `${count}:${d1W}:${d1H}`;
         let ubo = this._mipCsUbos.get(uKey);
         if (!ubo) {
-          ubo = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          ubo = d.createBuffer({ label: 'g4-bridge-mip-cs-ubo', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
           d.queue.writeBuffer(ubo, 0, new Uint32Array([count, d1W, d1H, 0]));
           this._mipCsUbos.set(uKey, ubo);
         }
@@ -1452,7 +1488,7 @@ export class CustomShaderManager {
         const uKey = `${w}:${h}`;
         let ubo = this._mipCsNpotUbos.get(uKey);
         if (!ubo) {
-          ubo = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          ubo = d.createBuffer({ label: 'g4-bridge-mip-cs-ubo', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
           d.queue.writeBuffer(ubo, 0, new Uint32Array([w, h, 0, 0]));
           this._mipCsNpotUbos.set(uKey, ubo);
         }
@@ -1657,7 +1693,7 @@ export class CustomShaderManager {
 
     if (rec?.owned) {
       if (this._frameEncoder) this._flushFrameEncoder(false);
-      try { rec.texture?.destroy(); } catch {}
+      this._retireGpuResource(rec.texture);
     }
 
     // Native WebGPU CompressedTexture (BC1 / BC3 / BC4 / BC5 / BC6H / BC7 with mipmaps — e.g. Zstd KTX2!)
@@ -1956,8 +1992,8 @@ export class CustomShaderManager {
         }
         let buf = aRec?.buf;
         if (!buf || buf.size < byteSize) {
-          if (buf) { this._ownedAttrBufs.delete(buf); try { buf.destroy(); } catch {} }
-          buf = d.createBuffer({ size: byteSize, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+          if (buf) { this._ownedAttrBufs.delete(buf); this._retireGpuResource(buf); }
+          buf = d.createBuffer({ label: `g4-bridge-vbuf-${vi.name}`, size: byteSize, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
           this._ownedAttrBufs.add(buf);
         }
         d.queue.writeBuffer(buf, 0, uploadData);
@@ -1992,8 +2028,8 @@ export class CustomShaderManager {
           const byteSize = Math.max(16, (uploadIdx.byteLength + 3) & ~3);
           let buf = iRec?.buf;
           if (!buf || buf.size < byteSize) {
-            if (buf) { this._ownedAttrBufs.delete(buf); try { buf.destroy(); } catch {} }
-            buf = d.createBuffer({ size: byteSize, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+            if (buf) { this._ownedAttrBufs.delete(buf); this._retireGpuResource(buf); }
+            buf = d.createBuffer({ label: 'g4-bridge-ibuf', size: byteSize, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
             this._ownedAttrBufs.add(buf);
           }
           d.queue.writeBuffer(buf, 0, uploadIdx);
@@ -2046,8 +2082,8 @@ export class CustomShaderManager {
         const packed = packVertexPullBuffer(compiled.res.vertexPullLayout, attrMap, vCount, iCount);
         const byteSize = Math.max(16, (packed.byteLength + 15) & ~15);
         if (!drawState.pullBuf || drawState.pullBuf.size < byteSize) {
-          try { drawState.pullBuf?.destroy(); } catch {}
-          drawState.pullBuf = d.createBuffer({ size: byteSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+          this._retireGpuResource(drawState.pullBuf);
+          drawState.pullBuf = d.createBuffer({ label: 'g4-bridge-vertex-pull-ssbo', size: byteSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
           drawState.group2Bg = null; // buffer replaced -> rebuild bindGroup
           drawState.bgCache = null;
           drawState.selfBgCache = null;
@@ -2541,13 +2577,15 @@ export class CustomShaderManager {
     const dMat = obj.customDepthMaterial ?? mat;
     const { compiledOrProm: dComp, shaderUniforms: dUniforms } = this._resolveCompiledFast(obj, geom, dMat, renderer, sceneLightInfo, true, false, flipY);
     if (!dComp || dComp.then || !dComp.ok) return;
-    let sState = (obj._g4ShMgr === this && obj._g4ShMatId === dMat.id) ? obj._g4ShState : null;
+    let sState = (obj._g4ShMgr === this && obj._g4ShMatId === dMat.id && !obj._g4ShState?.destroyed) ? obj._g4ShState : null;
     if (!sState) {
       const skey = `sh:${obj.id}:${dMat.id}`;
       sState = this._objectDraws.get(skey);
-      if (!sState) {
-        sState = { objId: obj.id, vertexBufs: null, indexBuf: null, indexVer: '', pullBuf: null, pullVer: '', group2Bg: null, compiledRef: null, ringGen: 0, shTexId: -1, texIds: null, texVers: null, resolvedTex: null };
+      if (!sState || sState.destroyed) {
+        sState = { objId: obj.id, obj, destroyed: false, vertexBufs: null, indexBuf: null, indexVer: '', pullBuf: null, pullVer: '', group2Bg: null, compiledRef: null, ringGen: 0, shTexId: -1, texIds: null, texVers: null, resolvedTex: null };
         this._objectDraws.set(skey, sState);
+      } else {
+        sState.obj = obj;
       }
       obj._g4ShMgr = this; obj._g4ShMatId = dMat.id; obj._g4ShState = sState;
     }
@@ -2616,8 +2654,8 @@ export class CustomShaderManager {
     let rtRec = this._rtCache.get(sh.map.id);
     if (!rtRec || rtRec.width !== w || rtRec.height !== h || rtRec.depthFormat !== depthFmt) {
       if (rtRec) {
-        for (const t of rtRec.colorTextures) { try { t.destroy(); } catch {} }
-        try { rtRec.depthTexture?.destroy(); } catch {}
+        for (const t of rtRec.colorTextures) this._retireGpuResource(t);
+        this._retireGpuResource(rtRec.depthTexture);
       }
       const depthTexture = this.device.createTexture({
         size: [w, h, 1],
@@ -2697,7 +2735,7 @@ export class CustomShaderManager {
   clearOverrideSunShadow() {
     this._overrideSunMat = null;
     this._overrideSunView = null;
-    try { this._overrideSunTex?.destroy(); } catch {}
+    this._retireGpuResource(this._overrideSunTex);
     this._overrideSunTex = null;
     this._overrideSunSize = 0;
   }
@@ -2720,17 +2758,19 @@ export class CustomShaderManager {
       return null; // Still compiling async on frame 0; renderer will re-draw once ready
     }
 
-    let drawState = (!targetRt && obj._g4DrawMgr === this && obj._g4DrawMatId === mat.id)
+    let drawState = (!targetRt && obj._g4DrawMgr === this && obj._g4DrawMatId === mat.id && !obj._g4DrawState?.destroyed)
       ? obj._g4DrawState
-      : (targetRt && obj._g4RtDrawMgr === this && obj._g4RtDrawMatId === mat.id && obj._g4RtDrawTargetId === targetRt.id)
+      : (targetRt && obj._g4RtDrawMgr === this && obj._g4RtDrawMatId === mat.id && obj._g4RtDrawTargetId === targetRt.id && !obj._g4RtDrawState?.destroyed)
         ? obj._g4RtDrawState
         : null;
     if (!drawState) {
       const objKey = `${obj.id}:${mat.id}:${targetRt?.id ?? 0}`;
       drawState = this._objectDraws.get(objKey);
-      if (!drawState) {
-        drawState = { objId: obj.id, vertexBufs: null, indexBuf: null, indexVer: '', pullBuf: null, pullVer: '', group2Bg: null, compiledRef: null, ringGen: 0, shTexId: -1, texIds: null, texVers: null, resolvedTex: null };
+      if (!drawState || drawState.destroyed) {
+        drawState = { objId: obj.id, obj, destroyed: false, vertexBufs: null, indexBuf: null, indexVer: '', pullBuf: null, pullVer: '', group2Bg: null, compiledRef: null, ringGen: 0, shTexId: -1, texIds: null, texVers: null, resolvedTex: null };
         this._objectDraws.set(objKey, drawState);
+      } else {
+        drawState.obj = obj;
       }
       if (!targetRt) { obj._g4DrawMgr = this; obj._g4DrawMatId = mat.id; obj._g4DrawState = drawState; }
       else { obj._g4RtDrawMgr = this; obj._g4RtDrawMatId = mat.id; obj._g4RtDrawTargetId = targetRt.id; obj._g4RtDrawState = drawState; }
@@ -2940,7 +2980,10 @@ export class CustomShaderManager {
     pass.setPipeline(pipe);
     if (compiledOrProm.hasUbo) { _dynOfs[0] = uboOffset; pass.setBindGroup(2, ds.group2Bg, _dynOfs); }
     else pass.setBindGroup(2, ds.group2Bg);
-    for (let b = 0; b < ds.vertexBufs.length; b++) pass.setVertexBuffer(b, ds.vertexBufs[b].buf);
+    for (let b = 0; b < ds.vertexBufs.length; b++) {
+      const vb = ds.vertexBufs[b];
+      pass.setVertexBuffer(b, vb.shared ? (vb.isWhite ? this._sharedWhiteVBuf : this._sharedZeroVBuf) : vb.buf);
+    }
     if (ds.indexCount > 0 && ds.indexBuf) {
       pass.setIndexBuffer(ds.indexBuf, ds.indexFormat || 'uint32');
       pass.drawIndexed(ds.indexCount, ds.instanceCount, 0, 0, 0);
@@ -3171,7 +3214,7 @@ export class CustomShaderManager {
     this._textureCache.delete(tex.id);
     if (rec.owned) {
       if (this._frameEncoder) this._flushFrameEncoder(false);
-      try { rec.texture?.destroy(); } catch {}
+      this._retireGpuResource(rec.texture);
     }
   }
 
@@ -3182,17 +3225,17 @@ export class CustomShaderManager {
     if (rec.pendingClear) { rec.pendingClear = null; this._pendingClearRecs.delete(rec); }
     if (this._frameEncoder) this._flushFrameEncoder(false);
     this._rtCache.delete(rt.id);
-    this._destroyRtRec(rec);
+    this._destroyRtRec(rec, false);
   }
 
-  _destroyRtRec(rec) {
+  _destroyRtRec(rec, immediate = false) {
     if (!rec) return;
-    for (const t of rec.colorTextures ?? []) { try { t.destroy(); } catch {} }
-    for (const t of rec.msaaColorTextures ?? []) { try { t?.destroy(); } catch {} }
-    for (const t of rec.readColorTextures ?? []) { try { t?.destroy(); } catch {} }
-    try { rec.depthTexture?.destroy(); } catch {}
-    try { rec.msaaDepthTexture?.destroy(); } catch {}
-    try { rec.readDepthTexture?.destroy(); } catch {}
+    for (const t of rec.colorTextures ?? []) this._retireGpuResource(t, immediate);
+    for (const t of rec.msaaColorTextures ?? []) this._retireGpuResource(t, immediate);
+    for (const t of rec.readColorTextures ?? []) this._retireGpuResource(t, immediate);
+    this._retireGpuResource(rec.depthTexture, immediate);
+    this._retireGpuResource(rec.msaaDepthTexture, immediate);
+    this._retireGpuResource(rec.readDepthTexture, immediate);
   }
 
   _ensureRenderTargetGpu(rt) {
@@ -3430,7 +3473,7 @@ export class CustomShaderManager {
           { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true } },
         ],
       });
-      this._pmremUboBuf = d.createBuffer({ size: 64 * 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this._pmremUboBuf = d.createBuffer({ label: 'g4-bridge-pmrem-ubo', size: 64 * 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     }
     let ggxPipe = this._pmremGgxPipes.get(fmt);
     if (!ggxPipe) {
@@ -3888,6 +3931,7 @@ export class CustomShaderManager {
     const byteSize = bytesPerRow * height;
     let pool = this._readbackPool.get(byteSize);
     let staging = pool && pool.length > 0 ? pool.pop() : this.device.createBuffer({
+      label: 'g4-bridge-rt-readback',
       size: byteSize,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
@@ -3948,7 +3992,7 @@ export class CustomShaderManager {
       fragment: { module: mod, entryPoint: 'fs_srb', targets: [{ format }] },
     });
     if (!this._syncReadUbo) {
-      this._syncReadUbo = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this._syncReadUbo = d.createBuffer({ label: 'g4-bridge-sync-read-ubo', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     }
     this._syncReadFmt = format;
     return true;
@@ -4075,24 +4119,46 @@ export class CustomShaderManager {
     for (const [k, st] of this._objectDraws) {
       if (st.objId < 0) continue; // Keep cached QuadMesh fullscreen pass states
       if (!activeObjIds.has(st.objId)) {
-        this._destroyDrawState(st);
+        this._destroyDrawState(st, false);
         this._objectDraws.delete(k);
       }
     }
   }
 
-  _destroyDrawState(st) {
+  _destroyDrawState(st, immediate = false) {
+    if (!st) return;
+    st.destroyed = true;
+    const obj = st.obj;
+    if (obj) {
+      if (obj._g4DrawState === st) { obj._g4DrawState = null; obj._g4DrawMgr = null; }
+      if (obj._g4RtDrawState === st) { obj._g4RtDrawState = null; obj._g4RtDrawMgr = null; }
+      if (obj._g4ShState === st) { obj._g4ShState = null; obj._g4ShMgr = null; }
+      st.obj = null;
+    }
     // vertexBufs & indexBuf are owned by this._geomCache (shared across cloned meshes!)
-    try { st.pullBuf?.destroy(); } catch {}
-    try { st.uboBuf?.destroy(); } catch {}
-    if (st.cascadeUbos) for (const b of st.cascadeUbos) { try { b?.destroy(); } catch {} }
+    this._retireGpuResource(st.pullBuf, immediate);
+    this._retireGpuResource(st.uboBuf, immediate);
+    if (st.cascadeUbos) {
+      for (const b of st.cascadeUbos) this._retireGpuResource(b, immediate);
+    }
+    st.pullBuf = null;
+    st.pullVer = '';
+    st.uboBuf = null;
+    st.cascadeUbos = null;
+    st.group2Bg = null;
+    st.bgCache = null;
+    st.selfBgCache = null;
+    st.compiledRef = null;
+    st.resolvedTex = null;
+    st._syncGeom = null;
+    st._syncComp = null;
   }
 
   dispose() {
     if (this.disposed) return;
     if (this._frameEncoder) { try { this._flushFrameEncoder(true); } catch { this._frameEncoder = null; } }
     this.disposed = true;
-    for (const st of this._objectDraws.values()) this._destroyDrawState(st);
+    for (const st of this._objectDraws.values()) this._destroyDrawState(st, true);
     this._objectDraws.clear();
     for (const b of this._ownedAttrBufs) { try { b?.destroy(); } catch {} }
     this._ownedAttrBufs.clear();
@@ -4105,7 +4171,7 @@ export class CustomShaderManager {
     for (const rec of this._textureCache.values()) { if (rec.owned) { try { rec.texture?.destroy(); } catch {} } }
     this._textureCache.clear();
     for (const rec of this._rtCache.values()) {
-      this._destroyRtRec(rec);
+      this._destroyRtRec(rec, true);
     }
     this._rtCache.clear();
     for (const t of [this._fallback2d, this._fallbackCube, this._fallback3d, this._fallbackDepth]) {
@@ -4123,6 +4189,8 @@ export class CustomShaderManager {
     this._overrideSunView = null;
     for (const b of this._retiredRingBufs) { try { b?.destroy(); } catch {} }
     this._retiredRingBufs.length = 0;
+    for (const r of this._pendingRetireAfterSubmit) { try { r?.destroy(); } catch {} }
+    this._pendingRetireAfterSubmit.length = 0;
     this._pendingClearRecs.clear();
     for (const u of this._mipCsUbos.values()) { try { u?.destroy(); } catch {} }
     this._mipCsUbos.clear();

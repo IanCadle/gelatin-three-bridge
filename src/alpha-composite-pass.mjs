@@ -101,7 +101,7 @@ export class AlphaCompositePass {
       fragment: { module: mod, entryPoint: 'fs_main', targets: [{ format: swapFormat }] },
       primitive: { topology: 'triangle-list' },
     });
-    this._ubo = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this._ubo = device.createBuffer({ label: 'g4-bridge-alpha-composite-ubo', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this._cachedBg = null;
   }
 
