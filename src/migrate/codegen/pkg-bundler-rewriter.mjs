@@ -5,10 +5,34 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { PatchSet, applyTextPatches, planImportEdits } from './patch-emitter.mjs';
+import { createWorkItem, formatBlockingMarker } from '../ir/schema.mjs';
 
-const REMOVED_PACKAGES = new Set(['three', '@types/three', '@gelatin/three-bridge']);
+const REMOVED_PACKAGES = new Set([
+  'three',
+  '@types/three',
+  '@gelatin/three-bridge',
+  'three-mesh-bvh',
+  'three-stdlib',
+  'three-bvh-csg',
+]);
 const DEP_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 const OVERRIDE_SECTIONS = ['overrides', 'resolutions'];
+
+/**
+ * Returns true if `pkgName` is `three`, `@types/three`, `@gelatin/three-bridge*`,
+ * or a transitive Three.js ecosystem package (`three-mesh-bvh`, `three-stdlib`,
+ * `@comfyorg/fbx-exporter-three`, `@react-three/*`, `*-three*`).
+ * Never matches `@gelatin/engine` or unrelated `@gelatin/*` packages.
+ */
+export function isForbiddenThreePackage(pkgName) {
+  if (typeof pkgName !== 'string' || !pkgName) return false;
+  if (REMOVED_PACKAGES.has(pkgName)) return true;
+  if (pkgName === '@gelatin/three-bridge' || pkgName.startsWith('@gelatin/three-bridge/')) return true;
+  if (pkgName.startsWith('@gelatin/')) return false;
+  if (/^@react-three\//i.test(pkgName)) return true;
+  if (/(?:^|[-_/])three(?:[-_/]|$)/i.test(pkgName)) return true;
+  return false;
+}
 
 function detectJsonIndent(text) {
   const m = text.match(/^[ \t]+(?=")/m);
@@ -16,14 +40,20 @@ function detectJsonIndent(text) {
 }
 
 function isBridgeOrThreeSpecifier(spec) {
-  if (typeof spec !== 'string') return false;
-  return (
+  if (typeof spec !== 'string' || !spec) return false;
+  if (
     spec === 'three' ||
     spec.startsWith('three/') ||
     spec === '@types/three' ||
     spec === '@gelatin/three-bridge' ||
     spec.startsWith('@gelatin/three-bridge/')
-  );
+  ) {
+    return true;
+  }
+  const rootPkg = spec.startsWith('@')
+    ? spec.split('/').slice(0, 2).join('/')
+    : spec.split('/')[0];
+  return isForbiddenThreePackage(rootPkg);
 }
 
 /**
@@ -45,7 +75,7 @@ export function rewritePackageJson(pkgInput, opts = {}) {
     const map = pkg[section];
     if (!map || typeof map !== 'object') continue;
     for (const key of Object.keys(map)) {
-      if (REMOVED_PACKAGES.has(key) || key.startsWith('@gelatin/three-bridge')) {
+      if (isForbiddenThreePackage(key)) {
         delete map[key];
         removed.push(`${section}.${key}`);
         changed = true;
@@ -62,8 +92,7 @@ export function rewritePackageJson(pkgInput, opts = {}) {
     for (const [key, val] of Object.entries(map)) {
       const valStr = typeof val === 'string' ? val : '';
       if (
-        REMOVED_PACKAGES.has(key) ||
-        key.startsWith('three') ||
+        isForbiddenThreePackage(key) ||
         valStr.includes('@gelatin/three-bridge')
       ) {
         delete map[key];
@@ -312,6 +341,74 @@ export function rewriteViteConfig(sourceText, ts, opts = {}) {
           `remove-optimizeDeps-${key}`,
         );
       }
+
+      // Rollup/Vite `manualChunks` (`{ 'three-core': ['three'], ... }` OR `(id) => { if (id.includes('three')) return 'three-core'; }`)
+      if (key === 'manualChunks') {
+        if (ts.isObjectLiteralExpression(node.initializer)) {
+          const props = node.initializer.properties;
+          const matching = [];
+          for (let i = 0; i < props.length; i++) {
+            const p = props[i];
+            if (!ts.isPropertyAssignment(p)) continue;
+            const pk = getPropertyKeyName(ts, p.name) ?? '';
+            const pv = p.initializer.getText(sf);
+            if (/three/i.test(pk) || /['"`](?:@react-three\/|three(?:[-/]|['"`]))/i.test(pv)) {
+              matching.push(i);
+            }
+          }
+          if (matching.length > 0 && matching.length === props.length) {
+            patch.replace(node.initializer.getStart(sf), node.initializer.getEnd(), '{}', 'clear-three-manualChunks');
+            actions.push(`cleared ${matching.length} three manualChunks entry(s)`);
+          } else if (matching.length > 0) {
+            removeListElementIndices(sourceText, props, matching, patch, sf, 'remove-three-manualChunks');
+            actions.push(`remove-three-manualChunks (${matching.length})`);
+          }
+        } else if ((ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) && ts.isBlock(node.initializer.body)) {
+          for (const st of node.initializer.body.statements) {
+            if (ts.isIfStatement(st)) {
+              const condText = st.expression.getText(sf);
+              const thenText = st.thenStatement.getText(sf);
+              if (!st.elseStatement && (/three/i.test(condText) || /return\s+['"`][^'"`]*three/i.test(thenText))) {
+                patch.removeLine(st.getStart(sf), st.getEnd(), 'remove-three-manualChunks-branch');
+                actions.push('remove-three-manualChunks-branch');
+              }
+            }
+          }
+        }
+      }
+
+      // Vite 8 / Rolldown `codeSplitting: { groups: [{ name: 'three-core', test: /three\.core\.js$/, ... }] }`
+      if (key === 'groups' && ts.isArrayLiteralExpression(node.initializer)) {
+        removeMatchingArrayElements(
+          node.initializer,
+          (el) => {
+            if (!ts.isObjectLiteralExpression(el)) return false;
+            for (const p of el.properties) {
+              if (!ts.isPropertyAssignment(p)) continue;
+              const pk = getPropertyKeyName(ts, p.name);
+              const pv = p.initializer.getText(sf);
+              if (pk === 'name' && /three/i.test(pv)) return true;
+              if (pk === 'test' && /three/i.test(pv)) return true;
+            }
+            return false;
+          },
+          'remove-three-codeSplitting-group',
+        );
+      }
+    }
+
+    // Method shorthand `manualChunks(id) { if (id.includes('three')) return 'three-core'; }`
+    if (ts.isMethodDeclaration(node) && getPropertyKeyName(ts, node.name) === 'manualChunks' && node.body) {
+      for (const st of node.body.statements) {
+        if (ts.isIfStatement(st) && !st.elseStatement) {
+          const condText = st.expression.getText(sf);
+          const thenText = st.thenStatement.getText(sf);
+          if (/three/i.test(condText) || /return\s+['"`][^'"`]*three/i.test(thenText)) {
+            patch.removeLine(st.getStart(sf), st.getEnd(), 'remove-three-manualChunks-branch');
+            actions.push('remove-three-manualChunks-branch');
+          }
+        }
+      }
     }
 
     ts.forEachChild(node, visit);
@@ -416,4 +513,176 @@ export function rewriteProjectConfigFiles(repoDir, ts, opts = {}) {
   }
 
   return results;
+}
+
+const SCRIPT_SCAN_DIRS = new Set(['scripts', 'editor', 'tools', 'bin']);
+const SCRIPT_EXT_RE = /\.(?:m?js|cjs|mts|ts)$/i;
+const DIRECT_NODE_MODULES_THREE_RE = /node_modules[\\/]+(?:three(?:[\\/'"]|$)|@types[\\/]three|three-[a-z0-9-]+|[^'"\\/\s]*-three(?:[\\/'"]|$))/i;
+const LICENSE_NODE_MODULES_RE = /node_modules[\\/]/i;
+const THREE_PKG_LITERAL_RE = /['"`](?:three|@types\/three|three-mesh-bvh|three-stdlib|@comfyorg\/fbx-exporter-three|@react-three\/[^'"`]+|[^'"`\s/]+-three(?:-[^'"`\s/]+)?)['"`]/i;
+
+function makeSlugId(prefix, relFile) {
+  const slug = String(relFile || 'file')
+    .replace(/^.*\//, '')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[^A-Za-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toUpperCase()
+    .slice(0, 22) || 'FILE';
+  return `${prefix}-${slug}`;
+}
+
+function inspectBuildScriptText(relFile, text) {
+  if (!text) return null;
+  if (DIRECT_NODE_MODULES_THREE_RE.test(text)) {
+    return 'Direct node_modules/three reference in build/packaging script';
+  }
+  if (LICENSE_NODE_MODULES_RE.test(text) && THREE_PKG_LITERAL_RE.test(text)) {
+    return 'Build/packaging script reads node_modules/* for three or transitive Three.js package';
+  }
+  return null;
+}
+
+function inspectPrebuiltHtmlText(relFile, text) {
+  if (!text || text.length < 1024) return null;
+  // Normal thin Vite entry HTML (`<script type="module" src="/src/main.js">`) has no embedded bundle.
+  // Use O(1)-stack indexOf scanning (never greedy regexes over 25+ MB HTML bundles!).
+  if (text.length < 65536) {
+    const sIdx = text.search(/<script\b[^>]*>/i);
+    if (sIdx < 0) return null;
+    const gt = text.indexOf('>', sIdx);
+    const closeIdx = gt >= 0 ? text.toLowerCase().indexOf('</script', gt) : -1;
+    if (gt < 0 || closeIdx < 0 || closeIdx - gt < 512) return null;
+  }
+  // Fast linear-time signature scan (handles 25+ MB single-file standalone HTML bundles in <5 ms!)
+  if (
+    text.includes('__THREE__') ||
+    text.includes('THREE.WebGLRenderer') ||
+    text.includes('WebGLPrograms') ||
+    text.includes('THREE.REVISION') ||
+    text.includes('three.module.js') ||
+    text.includes('three.module.min.js') ||
+    (text.includes('WebGLRenderer') && (text.includes('MeshStandardMaterial') || text.includes('Three.js authors') || text.length >= 65536))
+  ) {
+    return `Prebuilt HTML bundle (${Math.round(text.length / 1024)} KB) embeds stock Three.js runtime`;
+  }
+  return null;
+}
+
+/**
+ * Scans project build/packaging scripts (`scripts/`, `editor/`, root scripts) for `node_modules/three`
+ * references and top-level `*.html` files for prebuilt embedded stock-Three.js bundles, returning
+ * structured Tier-3 work items for `gelatin-migrate.ir.json`.
+ */
+export function scanLegacyBuildScriptsAndHtml(input) {
+  const isVirtual = typeof input === 'object' && input !== null && input.files && typeof input.files === 'object';
+  const workItems = [];
+  const findings = [];
+
+  const checkScript = (relFile, text) => {
+    const reason = inspectBuildScriptText(relFile, text);
+    if (!reason) return;
+    const id = makeSlugId('MIG-BUILD-SCRIPT', relFile);
+    findings.push({ kind: 'build-script', file: relFile, reason, workItemId: id });
+    workItems.push(createWorkItem({
+      id,
+      category: 'unclassified_tier3',
+      files: [relFile],
+      legacyConstructs: [reason],
+      targetGelatinApi: ['@gelatin/engine/package.json'],
+      invariants: ['zero_three_build_dependency', 'gate0_pure_native'],
+      blockingGate0Marker: formatBlockingMarker(id),
+      notes: `Build/packaging script "${relFile}" references node_modules/three or a transitive Three.js package; update or remove Three.js paths before final packaging.`,
+    }));
+  };
+
+  const checkHtml = (relFile, text) => {
+    const reason = inspectPrebuiltHtmlText(relFile, text);
+    if (!reason) return;
+    const id = makeSlugId('MIG-PREBUILT-HTML', relFile);
+    findings.push({ kind: 'prebuilt-html', file: relFile, reason, workItemId: id });
+    workItems.push(createWorkItem({
+      id,
+      category: 'unclassified_tier3',
+      files: [relFile],
+      legacyConstructs: [reason],
+      targetGelatinApi: ['vite build (clean native @gelatin/engine entry HTML)'],
+      invariants: ['zero_stock_three_in_html', 'gate0_pure_native'],
+      blockingGate0Marker: formatBlockingMarker(id),
+      notes: `Prebuilt standalone HTML "${relFile}" embeds a bundled stock Three.js runtime; replace with a clean Vite entry HTML rebuilt from native @gelatin/engine.`,
+    }));
+  };
+
+  if (isVirtual) {
+    for (const [rawPath, text] of Object.entries(input.files)) {
+      if (typeof text !== 'string') continue;
+      const rel = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+      const top = rel.split('/')[0];
+      if (rel.endsWith('.html') && !rel.includes('/')) {
+        checkHtml(rel, text);
+      } else if (SCRIPT_EXT_RE.test(rel) && (SCRIPT_SCAN_DIRS.has(top) || !rel.includes('/'))) {
+        checkScript(rel, text);
+      }
+    }
+    return { workItems, findings };
+  }
+
+  const absRoot = path.resolve(String(input));
+  if (!fs.existsSync(absRoot)) return { workItems, findings };
+
+  let rootEntries = [];
+  try {
+    rootEntries = fs.readdirSync(absRoot, { withFileTypes: true });
+  } catch {
+    return { workItems, findings };
+  }
+
+  const scanScriptDir = (dirAbs, relPrefix) => {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name === 'node_modules' || ent.name === 'dist' || ent.name.startsWith('.')) continue;
+      const full = path.join(dirAbs, ent.name);
+      const rel = `${relPrefix}/${ent.name}`;
+      if (ent.isDirectory()) {
+        scanScriptDir(full, rel);
+      } else if (ent.isFile() && SCRIPT_EXT_RE.test(ent.name)) {
+        try {
+          const stat = fs.statSync(full);
+          if (stat.size > 512 * 1024) continue;
+          checkScript(rel, fs.readFileSync(full, 'utf8'));
+        } catch {
+          // ignore unreadable files
+        }
+      }
+    }
+  };
+
+  for (const ent of rootEntries) {
+    const full = path.join(absRoot, ent.name);
+    if (ent.isFile()) {
+      if (/\.html?$/i.test(ent.name)) {
+        try {
+          checkHtml(ent.name, fs.readFileSync(full, 'utf8'));
+        } catch {
+          // ignore
+        }
+      } else if (SCRIPT_EXT_RE.test(ent.name) && !/^vite\.config\./i.test(ent.name)) {
+        try {
+          const stat = fs.statSync(full);
+          if (stat.size <= 512 * 1024) checkScript(ent.name, fs.readFileSync(full, 'utf8'));
+        } catch {
+          // ignore
+        }
+      }
+    } else if (ent.isDirectory() && SCRIPT_SCAN_DIRS.has(ent.name)) {
+      scanScriptDir(full, ent.name);
+    }
+  }
+
+  return { workItems, findings };
 }

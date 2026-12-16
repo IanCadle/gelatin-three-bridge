@@ -18,10 +18,12 @@ import {
   rewriteFileImports,
 } from '../../src/migrate/codegen/patch-emitter.mjs';
 import {
+  isForbiddenThreePackage,
   rewritePackageJson,
   rewriteProjectConfigFiles,
   rewriteTsConfig,
   rewriteViteConfig,
+  scanLegacyBuildScriptsAndHtml,
 } from '../../src/migrate/codegen/pkg-bundler-rewriter.mjs';
 
 const SCRATCH_UPSTREAM =
@@ -913,4 +915,156 @@ test('25. rewriteProjectConfigFiles() rewrites package.json, vite.config.js, and
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('26. Wave M4-Feedback-2 (#5c): buildSymbolTable propagates cross-module duck-typed Vector3/Color params into zero-Three helper modules', async () => {
+  const ctx = await createMigrationProgram({
+    files: {
+      'src/rocks/field.js': `
+        export function project(face, u, v, out) {
+          return out.set(1, v, -u).multiplyScalar(0.5);
+        }
+        export function tintHelper(col) {
+          return col.convertLinearToSRGB();
+        }
+      `,
+      'src/rocks/mesh.js': `
+        import * as T from 'three';
+        import { project, tintHelper } from './field.js';
+        export function buildRock() {
+          const p = project(0, 0.2, 0.3, new T.Vector3());
+          const c = tintHelper(new T.Color(0.5, 0.4, 0.3));
+          return { p, c };
+        }
+      `,
+    },
+  });
+
+  const sym = buildSymbolTable(ctx);
+  const fieldRec = sym.byFile['src/rocks/field.js'];
+  assert.equal(fieldRec.imports.length, 0, 'helper module has zero direct three imports');
+  assert.equal(fieldRec.duckTypedParams.length, 2, `expected 2 duck-typed params, got ${JSON.stringify(fieldRec.duckTypedParams)}`);
+  assert.ok(fieldRec.duckTypedParams.some((d) => d.paramName === 'out' && d.threeType === 'Vector3' && d.functionName === 'project'));
+  assert.ok(fieldRec.duckTypedParams.some((d) => d.paramName === 'col' && d.threeType === 'Color' && d.functionName === 'tintHelper'));
+  assert.equal(fieldRec.highestTier, 'tier1');
+  assert.equal(sym.summary.duckTypedParamsCount, 2);
+});
+
+test('27. Wave M4-Feedback-2 (#6a): rewritePackageJson strips transitive Three.js packages and rewriteViteConfig strips manualChunks & Rolldown codeSplitting.groups', async () => {
+  assert.equal(isForbiddenThreePackage('three-mesh-bvh'), true);
+  assert.equal(isForbiddenThreePackage('three-stdlib'), true);
+  assert.equal(isForbiddenThreePackage('@comfyorg/fbx-exporter-three'), true);
+  assert.equal(isForbiddenThreePackage('@react-three/fiber'), true);
+  assert.equal(isForbiddenThreePackage('@gelatin/engine'), false);
+  assert.equal(isForbiddenThreePackage('ktx-parse'), false);
+
+  const pkgIn = JSON.stringify({
+    name: 'koenji-like',
+    dependencies: { three: '^0.187.0', 'three-stdlib': '^2.30.0', 'ktx-parse': '1.1.0' },
+    devDependencies: {
+      '@types/three': '^0.187.0',
+      'three-mesh-bvh': '^0.10.1',
+      '@comfyorg/fbx-exporter-three': '1.0.2',
+      vite: '^8.4.1',
+    },
+    peerDependencies: { three: '^0.187.0' },
+  }, null, 2);
+  const pkgRes = rewritePackageJson(pkgIn, { gelatinVersion: '^1.4.0' });
+  assert.equal(pkgRes.pkg.dependencies.three, undefined);
+  assert.equal(pkgRes.pkg.dependencies['three-stdlib'], undefined);
+  assert.equal(pkgRes.pkg.dependencies['ktx-parse'], '1.1.0');
+  assert.equal(pkgRes.pkg.devDependencies['three-mesh-bvh'], undefined);
+  assert.equal(pkgRes.pkg.devDependencies['@comfyorg/fbx-exporter-three'], undefined);
+  assert.equal(pkgRes.pkg.devDependencies.vite, '^8.4.1');
+  assert.equal(pkgRes.pkg.peerDependencies, undefined);
+
+  const ts = await loadTypeScript();
+  const viteIn = `import { defineConfig } from 'vite';
+export default defineConfig({
+  resolve: { alias: [{ find: /^three$/, replacement: 'three/webgpu' }] },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'three-core': ['three'],
+          vendor: ['ktx-parse'],
+        },
+      },
+    },
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'three-core', test: /three\\.core\\.js$/, priority: 3 },
+            { name: 'three-tsl', test: /three\\.tsl\\.js$/, priority: 2 },
+            { name: 'app-ui', test: /ui\\.js$/, priority: 1 },
+          ],
+        },
+      },
+    },
+  },
+});
+`;
+  const viteRes = rewriteViteConfig(viteIn, ts, { fileName: 'vite.config.ts' });
+  assert.equal(viteRes.changed, true);
+  assert.ok(!viteRes.text.includes('three-core'), viteRes.text);
+  assert.ok(!viteRes.text.includes('three-tsl'), viteRes.text);
+  assert.ok(viteRes.text.includes("vendor: ['ktx-parse']"), viteRes.text);
+  assert.ok(viteRes.text.includes("name: 'app-ui'"), viteRes.text);
+  const parsed = ts.createSourceFile('vite.config.ts', viteRes.text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  assert.equal(parsed.parseDiagnostics.length, 0, viteRes.text);
+});
+
+test('28. Wave M4-Feedback-2 (#6b): scanLegacyBuildScriptsAndHtml flags node_modules/three build scripts and prebuilt stock-Three index.html', () => {
+  const res = scanLegacyBuildScriptsAndHtml({
+    files: {
+      'editor/standalone.js': `
+        import { readFileSync } from 'node:fs';
+        const licenses = ['three', '@comfyorg/fbx-exporter-three', 'fflate']
+          .map((name) => readFileSync('node_modules/' + name + '/LICENSE', 'utf8'));
+      `,
+      'scripts/clean.mjs': `console.log('pure native script');`,
+      'index.html': `<!doctype html><html><body><script type="module">${'/*x*/'.repeat(200)} const __THREE__ = "187"; class WebGLRenderer {}</script></body></html>`,
+    },
+  });
+  assert.equal(res.findings.length, 2, JSON.stringify(res.findings));
+  assert.ok(res.workItems.some((w) => w.id === 'MIG-BUILD-SCRIPT-STANDALONE' && w.files.includes('editor/standalone.js')));
+  assert.ok(res.workItems.some((w) => w.id === 'MIG-PREBUILT-HTML-INDEX' && w.files.includes('index.html')));
+
+  // Clean Vite entry index.html must NOT false-positive!
+  const cleanRes = scanLegacyBuildScriptsAndHtml({
+    files: {
+      'index.html': '<!doctype html><html><body><script type="module" src="/src/main.js"></script></body></html>',
+    },
+  });
+  assert.equal(cleanRes.findings.length, 0);
+});
+
+test('29. Wave M4-Feedback-Ship: analyzePassGraph detects CubeCamera + CubeRenderTarget + PMREMGenerator.fromCubemap probe bakes', async () => {
+  const ctx = await createMigrationProgram({
+    files: {
+      'src/illumination.ts': `
+        import * as T from 'three';
+        import { CubeRenderTarget, PMREMGenerator, type WebGPURenderer } from 'three/webgpu';
+        export function bakeProbe(scene: T.Scene, renderer: WebGPURenderer, filter: PMREMGenerator) {
+          const cube = new CubeRenderTarget(384, { type: T.HalfFloatType });
+          const capture = new T.CubeCamera(0.05, 385, cube);
+          capture.position.set(2, 1.57, 8.4);
+          const radiance = new CubeRenderTarget(256, { type: T.HalfFloatType });
+          capture.update(renderer as any, scene);
+          filter.fromCubemap(cube.texture, radiance as any);
+          return radiance;
+        }
+      `,
+    },
+  });
+  const dag = analyzePassGraph(ctx);
+  assert.ok(dag.patterns.includes('cube-pmrem-bake'), `expected cube-pmrem-bake pattern, got ${JSON.stringify(dag.patterns)}`);
+  assert.equal(dag.cubeProbes.length, 1);
+  assert.equal(dag.summary.cubeProbeCount, 1);
+  assert.equal(dag.cubeProbes[0].kind, 'CubeCamera');
+  assert.deepEqual(dag.cubeProbes[0].position, ['2', '1.57', '8.4']);
+  assert.equal(dag.cubeProbes[0].hasUpdateCall, true);
+  assert.equal(dag.cubeProbes[0].hasPmremPrefilter, true);
+  assert.ok(dag.targets.some((t) => t.kind === 'CubeRenderTarget' && t.name === 'cube'));
 });

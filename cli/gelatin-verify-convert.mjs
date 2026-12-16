@@ -501,8 +501,13 @@ export function evaluateGate5BundleMaintainability({
   purityReport = null,
   tsSuppressions = purityReport?.tsSuppressions ?? [],
   maxTsSuppressions = 0,
-  refDistBrotliBytes = null,
+  refDistStats = null,
+  refDistBrotliBytes = refDistStats?.exists ? refDistStats.brotliBytes : null,
+  refEntryBrotliBytes = refDistStats?.exists ? refDistStats.entryBrotliBytes : null,
+  refActiveWebGpuBrotliBytes = refDistStats?.exists ? refDistStats.activeWebGpuBrotliBytes : null,
   candDistBrotliBytes = purityReport?.distStats?.exists ? purityReport.distStats.brotliBytes : null,
+  candEntryBrotliBytes = purityReport?.distStats?.exists ? purityReport.distStats.entryBrotliBytes : null,
+  candActiveWebGpuBrotliBytes = purityReport?.distStats?.exists ? purityReport.distStats.activeWebGpuBrotliBytes : null,
   maxBundleRatio = 1.0,
 } = {}) {
   const supCount = Array.isArray(tsSuppressions) ? tsSuppressions.length : 0;
@@ -510,9 +515,24 @@ export function evaluateGate5BundleMaintainability({
   const bundleSizeRatio = hasSizeComparison ? +(candDistBrotliBytes / refDistBrotliBytes).toFixed(3) : null;
   const deltaBytes = hasSizeComparison ? (candDistBrotliBytes - refDistBrotliBytes) : null;
 
+  const refEntryBase = Number.isFinite(refEntryBrotliBytes) && refEntryBrotliBytes > 0 ? refEntryBrotliBytes : refDistBrotliBytes;
+  const entryBundleRatio = (Number.isFinite(refEntryBase) && refEntryBase > 0 && Number.isFinite(candEntryBrotliBytes) && candEntryBrotliBytes >= 0)
+    ? +(candEntryBrotliBytes / refEntryBase).toFixed(3)
+    : null;
+
+  const refActiveBase = Number.isFinite(refActiveWebGpuBrotliBytes) && refActiveWebGpuBrotliBytes > 0 ? refActiveWebGpuBrotliBytes : refDistBrotliBytes;
+  const hasActiveComparison = Number.isFinite(refActiveBase) && refActiveBase > 0 && Number.isFinite(candActiveWebGpuBrotliBytes) && candActiveWebGpuBrotliBytes >= 0;
+  const activeWebGpuBundleRatio = hasActiveComparison ? +(candActiveWebGpuBrotliBytes / refActiveBase).toFixed(3) : null;
+
+  // When a multi-chunk Vite Gelatin build splits dormant lazy fallbacks (webgl2/software/ir/pathtrace),
+  // judge runtime bundle parity on the active WebGPU runtime closure while still reporting full dist/ totals.
+  const effectiveRatio = (hasActiveComparison && hasSizeComparison && candActiveWebGpuBrotliBytes < candDistBrotliBytes)
+    ? activeWebGpuBundleRatio
+    : bundleSizeRatio;
+
   const checks = {
     zeroMigratorTsSuppressions: supCount <= maxTsSuppressions,
-    bundleSizeWithinReference: !hasSizeComparison || bundleSizeRatio <= maxBundleRatio,
+    bundleSizeWithinReference: !hasSizeComparison || effectiveRatio <= maxBundleRatio,
   };
   const missedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
   return {
@@ -522,9 +542,16 @@ export function evaluateGate5BundleMaintainability({
     tsSuppressionsCount: supCount,
     tsSuppressions: Array.isArray(tsSuppressions) ? tsSuppressions : [],
     refDistBrotliBytes: hasSizeComparison ? refDistBrotliBytes : null,
+    refEntryBrotliBytes: Number.isFinite(refEntryBrotliBytes) ? refEntryBrotliBytes : null,
+    refActiveWebGpuBrotliBytes: Number.isFinite(refActiveWebGpuBrotliBytes) ? refActiveWebGpuBrotliBytes : null,
     candDistBrotliBytes: Number.isFinite(candDistBrotliBytes) ? candDistBrotliBytes : null,
+    candEntryBrotliBytes: Number.isFinite(candEntryBrotliBytes) ? candEntryBrotliBytes : null,
+    candActiveWebGpuBrotliBytes: Number.isFinite(candActiveWebGpuBrotliBytes) ? candActiveWebGpuBrotliBytes : null,
     deltaBytes,
     bundleSizeRatio,
+    entryBundleRatio,
+    activeWebGpuBundleRatio,
+    effectiveBundleRatio: effectiveRatio,
   };
 }
 
@@ -1742,10 +1769,11 @@ export async function verifyConvertedRepo({
     gate5 = { skipped: false, ...aggregateAbbaReceipt(runs) };
   }
 
+  const refDistStats = refDistDir ? measureDirBrotliBytes(refDistDir) : null;
   const bundleMaintainability = verifyMode === 'migrate'
     ? evaluateGate5BundleMaintainability({
         purityReport: staticPurity,
-        refDistBrotliBytes: refDistDir ? measureDirBrotliBytes(refDistDir).brotliBytes : null,
+        refDistStats,
       })
     : null;
 

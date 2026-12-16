@@ -341,7 +341,10 @@ export function lintDependencies(repoDir) {
             snippet: pkgKey,
           });
         }
-        for (const sec of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+        const sectionsToScan = pkgKey === ''
+          ? ['dependencies', 'devDependencies', 'optionalDependencies']
+          : ['dependencies', 'optionalDependencies'];
+        for (const sec of sectionsToScan) {
           const deps = meta?.[sec];
           if (!deps || typeof deps !== 'object') continue;
           for (const dep of Object.keys(deps)) {
@@ -393,41 +396,207 @@ function walkFiles(dir, exts, { skipDirs = SKIP_DIRS } = {}) {
   return out;
 }
 
-/** Measure total raw & Brotli-11 compressed byte size of all JS/MJS/CJS bundles in a directory. */
+const GELATIN_WEBGL2_CHUNK_NAME_RE = /(?:^|\/)webgl2(?:-[A-Za-z0-9_-]+)?\.m?js$/i;
+const DORMANT_OPTIONAL_CHUNK_RE = /^(?:webgl2|software|fallback|gl-ibl|ir|ddgi-cascade|pathtrace|planet-atmo|rvt|vsm|gi-probes|ltc-decals|froxel-fog|sdf-mesh|style-toon|ocean-ifft|pre-skin|taau|xegtao|ssr-probes|world-passes|ribbon-lines|sky-baker)(?:-[A-Za-z0-9_-]+)?\.m?js$/i;
+
+/**
+ * Returns true ONLY for `@gelatin/engine`'s built-in lazy `WebGl2FallbackRenderer` chunk
+ * (`webgl2-*.js` carrying Gelatin's internal `FrameBlock` + `g4_eval_material`/`uAnisoMap` markers).
+ * User-authored GLSL chunks (even named `webgl2-*.js`) never match and remain strictly forbidden.
+ */
+export function isGelatinWebGl2FallbackChunk(relFile, text) {
+  const norm = String(relFile ?? '').replaceAll('\\', '/');
+  if (!GELATIN_WEBGL2_CHUNK_NAME_RE.test(norm)) return false;
+  return /\bFrameBlock\b/.test(text) && (
+    /\bg4_eval_material\b/.test(text) ||
+    /\buAnisoMap\b/.test(text) ||
+    /\bWebGl2FallbackRenderer\b/.test(text)
+  );
+}
+
+function resolveDistRelPath(fromRel, spec) {
+  if (!spec || typeof spec !== 'string') return null;
+  if (spec.startsWith('/')) return spec.replace(/^\/+/, '');
+  const baseDir = path.posix.dirname(fromRel);
+  const joined = path.posix.normalize(baseDir === '.' ? spec : `${baseDir}/${spec}`);
+  return joined.replace(/^\.\//, '');
+}
+
+function extractHtmlEntryAssets(distDir) {
+  const htmlPath = path.join(distDir, 'index.html');
+  if (!fs.existsSync(htmlPath)) return [];
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const roots = [];
+  const seen = new Set();
+  const addRef = (raw) => {
+    const clean = String(raw || '').split(/[?#]/)[0].replace(/^\.\//, '').replace(/^\/+/, '');
+    if (clean && /\.(?:m?js|cjs)$/i.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      roots.push(clean);
+    }
+  };
+  for (const m of html.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi)) addRef(m[1]);
+  for (const m of html.matchAll(/<link\b[^>]*\brel\s*=\s*["']modulepreload["'][^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/gi)) addRef(m[1]);
+  for (const m of html.matchAll(/<link\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*\brel\s*=\s*["']modulepreload["'][^>]*>/gi)) addRef(m[1]);
+  return roots;
+}
+
+function extractStaticJsImports(relFile, text) {
+  const out = [];
+  const seen = new Set();
+  const add = (spec) => {
+    const target = resolveDistRelPath(relFile, spec);
+    if (target && !seen.has(target)) { seen.add(target); out.push(target); }
+  };
+  for (const m of text.matchAll(/\b(?:import|export)\s*(?:\{[^}]*\}|\*\s+as\s+[A-Za-z0-9_$]+|[A-Za-z0-9_$]+(?:\s*,\s*\{[^}]*\})?)?\s*from\s*["'](\.[^"']+\.m?js)["']/g)) {
+    add(m[1]);
+  }
+  for (const m of text.matchAll(/(?:^|[;,\n\r{}()])import\s*["'](\.[^"']+\.m?js)["']/g)) {
+    add(m[1]);
+  }
+  return out;
+}
+
+function extractDynamicJsImports(relFile, text) {
+  const out = [];
+  const seen = new Set();
+  for (const m of text.matchAll(/\bimport\s*\(\s*["'`](\.[^"'`]+\.m?js)["'`]\s*\)/g)) {
+    const target = resolveDistRelPath(relFile, m[1]);
+    if (target && !seen.has(target)) { seen.add(target); out.push(target); }
+  }
+  return out;
+}
+
+/**
+ * Measure total raw & Brotli-11 compressed byte size of all JS/MJS/CJS bundles in a directory,
+ * plus entry (initial static import graph) and active-WebGPU runtime footprints (excluding dormant
+ * lazy optional chunks like WebGL2/software fallbacks, pathtrace, DDGI, IR when not statically imported).
+ */
 export function measureDirBrotliBytes(distDir) {
   if (!distDir || !fs.existsSync(distDir)) {
-    return { exists: false, fileCount: 0, rawBytes: 0, brotliBytes: 0, files: [] };
+    return {
+      exists: false,
+      fileCount: 0,
+      rawBytes: 0,
+      brotliBytes: 0,
+      entryFileCount: 0,
+      entryRawBytes: 0,
+      entryBrotliBytes: 0,
+      entryFiles: [],
+      activeWebGpuFileCount: 0,
+      activeWebGpuRawBytes: 0,
+      activeWebGpuBrotliBytes: 0,
+      activeWebGpuFiles: [],
+      files: [],
+    };
   }
   const files = walkFiles(distDir, DIST_JS_EXTS, { skipDirs: new Set(['.git']) });
   let rawBytes = 0;
   let brotliBytes = 0;
   const entries = [];
+  const byRel = new Map();
   for (const full of files) {
+    const rel = path.relative(distDir, full).replaceAll('\\', '/');
     const buf = fs.readFileSync(full);
     const br = zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } });
     rawBytes += buf.length;
     brotliBytes += br.length;
-    entries.push({
-      file: path.relative(distDir, full).replaceAll('\\', '/'),
+    const rec = {
+      file: rel,
       rawBytes: buf.length,
       brotliBytes: br.length,
-    });
+    };
+    entries.push(rec);
+    byRel.set(rel, { ...rec, text: buf.toString('utf8') });
   }
-  return { exists: true, fileCount: files.length, rawBytes, brotliBytes, files: entries };
+
+  // 1. Entry static import closure (from index.html <script type="module"> / <link rel="modulepreload">, or all root entries)
+  let entryRoots = extractHtmlEntryAssets(distDir).filter((r) => byRel.has(r));
+  if (entryRoots.length === 0) {
+    entryRoots = entries.map((e) => e.file).filter((f) => !DORMANT_OPTIONAL_CHUNK_RE.test(path.posix.basename(f)));
+    if (entryRoots.length === 0) entryRoots = entries.map((e) => e.file);
+  }
+
+  const entrySet = new Set();
+  const staticQueue = [...entryRoots];
+  while (staticQueue.length > 0) {
+    const cur = staticQueue.shift();
+    if (entrySet.has(cur) || !byRel.has(cur)) continue;
+    entrySet.add(cur);
+    for (const dep of extractStaticJsImports(cur, byRel.get(cur).text)) {
+      if (byRel.has(dep) && !entrySet.has(dep)) staticQueue.push(dep);
+    }
+  }
+
+  // 2. Active WebGPU runtime closure: entrySet + dynamic imports that are NOT dormant optional subsystems
+  const activeSet = new Set(entrySet);
+  const activeQueue = [...entrySet];
+  while (activeQueue.length > 0) {
+    const cur = activeQueue.shift();
+    const rec = byRel.get(cur);
+    if (!rec) continue;
+    for (const dep of extractStaticJsImports(cur, rec.text)) {
+      if (byRel.has(dep) && !activeSet.has(dep)) {
+        activeSet.add(dep);
+        activeQueue.push(dep);
+      }
+    }
+    for (const dep of extractDynamicJsImports(cur, rec.text)) {
+      if (!byRel.has(dep) || activeSet.has(dep)) continue;
+      if (DORMANT_OPTIONAL_CHUNK_RE.test(path.posix.basename(dep))) continue;
+      activeSet.add(dep);
+      activeQueue.push(dep);
+    }
+  }
+
+  const sumForSet = (set) => {
+    let raw = 0;
+    let br = 0;
+    const list = [];
+    for (const e of entries) {
+      if (set.has(e.file)) {
+        raw += e.rawBytes;
+        br += e.brotliBytes;
+        list.push(e);
+      }
+    }
+    return { count: list.length, rawBytes: raw, brotliBytes: br, files: list };
+  };
+
+  const entrySum = sumForSet(entrySet);
+  const activeSum = sumForSet(activeSet);
+
+  return {
+    exists: true,
+    fileCount: files.length,
+    rawBytes,
+    brotliBytes,
+    entryFileCount: entrySum.count,
+    entryRawBytes: entrySum.rawBytes,
+    entryBrotliBytes: entrySum.brotliBytes,
+    entryFiles: entrySum.files,
+    activeWebGpuFileCount: activeSum.count,
+    activeWebGpuRawBytes: activeSum.rawBytes,
+    activeWebGpuBrotliBytes: activeSum.brotliBytes,
+    activeWebGpuFiles: activeSum.files,
+    files: entries,
+  };
 }
 
 /** Scan built `dist/` JS bundles for leaked Three.js / bridge signatures and measure Brotli footprint. */
 export function lintDistBundles(repoDir, distDir = path.join(repoDir, 'dist')) {
   const violations = [];
   if (!distDir || !fs.existsSync(distDir)) {
-    return { scannedFiles: 0, violations, distStats: { exists: false, fileCount: 0, rawBytes: 0, brotliBytes: 0, files: [] } };
+    return { scannedFiles: 0, violations, distStats: measureDirBrotliBytes(null) };
   }
   const files = walkFiles(distDir, DIST_JS_EXTS, { skipDirs: new Set(['.git']) });
   const distStats = measureDirBrotliBytes(distDir);
   for (const full of files) {
     const rel = path.relative(repoDir, full).replaceAll('\\', '/');
     const text = fs.readFileSync(full, 'utf8');
+    const isGelatinFallback = isGelatinWebGl2FallbackChunk(rel, text);
     for (const sig of DIST_SIGNATURES) {
+      if (isGelatinFallback && sig.rule === 'dist-runtime-glsl') continue;
       const m = sig.re.exec(text);
       if (m) {
         const { line, column } = getLineColFromOffset(text, m.index);

@@ -343,14 +343,14 @@ describe('Wave M3-A — Tier-1 Geometry, Materials, Lights, HDRI, GLTF & Raycast
     `;
     const { output, stats } = await runTier1OnSource('src/geoms.mjs', src);
     assert.equal(stats['geom-mat'].geometriesLowered, 6);
-    assert.match(output, /import \{ bevelBox, cylinder, plane, sphere, torus \} from '@gelatin\/engine';/);
+    assert.match(output, /import \{ bevelBox, cylinder, mat4, plane, sphere, torus, transformMesh \} from '@gelatin\/engine';/);
     assert.match(output, /b: bevelBox\(2, 3, 4, 0\)/);
     assert.match(output, /s: sphere\(1\.5, 24, 16\)/);
     assert.match(output, /cy: cylinder\(0\.5, 0\.8, 2, 18, 0\)/);
     assert.match(output, /co: cylinder\(0, 0\.6, 1\.8, 16, 0\)/);
-    assert.match(output, /pl: plane\(10, 10, 4, 4\)/);
-    // Note TorusGeometry(radius, tube, radialSegs=12, tubularSegs=48) -> torus(2, 0.3, 48, 12)
-    assert.match(output, /to: torus\(2, 0\.3, 48, 12\)/);
+    assert.match(output, /pl: transformMesh\(plane\(10, 10, 4, 4\), mat4\.fromTRS\(null, \[Math\.PI \/ 2, 0, 0\]\)\)/);
+    // Note TorusGeometry(radius, tube, radialSegs=12, tubularSegs=48) -> XY-oriented torus(2, 0.3, 48, 12)
+    assert.match(output, /to: transformMesh\(torus\(2, 0\.3, 48, 12\), mat4\.fromTRS\(null, \[Math\.PI \/ 2, 0, 0\]\)\)/);
     assert.equal(/\bgeom\./.test(output), false);
   });
 
@@ -873,5 +873,381 @@ describe('Wave M3-A — Order-Independence, Comment Preservation & Full Micro-Re
     `;
     const rAttr = await runTier1OnSource('src/attr.mjs', attrSrc);
     assert.match(rAttr.output, /return arr;/);
+  });
+
+  it('33. Wave M4-Feedback-1: defers mountViewer past scene/camera declarations to prevent TDZ ReferenceError', async () => {
+    const src = `
+      import * as THREE from 'three';
+      export async function bootWater() {
+        const renderer = new THREE.WebGLRenderer({ antialias: false });
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+        const camera = new THREE.PerspectiveCamera(50, 1, 0.5, 80000);
+        const scene = new THREE.Scene();
+        function helperInner() {
+          const innerCam = new THREE.PerspectiveCamera(20, 1, 0.1, 10);
+          return innerCam;
+        }
+        return { renderer, camera, scene, helperInner };
+      }
+    `;
+    const { output } = await runTier1OnSource('src/tdz-boot.mjs', src);
+    assert.match(output, /let renderer = null;/);
+    const sceneIdx = output.indexOf("const scene = createScene('studio');");
+    const camIdx = output.indexOf('const camera = { fovY:');
+    const mountIdx = output.indexOf('renderer = await mountViewer(document.body, scene,');
+    assert.ok(sceneIdx > 0 && camIdx > 0 && mountIdx > 0, `expected deferred mountViewer:\n${output}`);
+    assert.ok(mountIdx > sceneIdx && mountIdx > camIdx, 'mountViewer must execute strictly AFTER both camera and scene declarations');
+    assert.equal(output.includes('innerCam'), true);
+    assert.equal(/camera:\s*innerCam/.test(output), false, 'outer mountViewer must not capture inner function camera');
+  });
+
+  it('34. Wave M4-Feedback-1: lowers Vector2 constructors, .x/.y tuple accesses, chained normalize/dot/length, and getDrawingBufferSize without touching plain objects', async () => {
+    const src = `
+      import * as THREE from 'three';
+      const heroRock = { x: 12, z: -8 };
+      function coast(deg) {
+        const a = THREE.MathUtils.degToRad(deg);
+        return new THREE.Vector2(Math.cos(a) * 100, Math.sin(a) * 100);
+      }
+      export function computeViews(renderer) {
+        const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+        const c = coast(45);
+        const out = new THREE.Vector2(heroRock.x, heroRock.z).normalize();
+        const side = new THREE.Vector2(-out.y, out.x);
+        const len = out.length();
+        const dp = out.dot(side);
+        return [size.x, size.y, c.x + out.x * 10 - side.x * 5, c.y + out.y * 10 - side.y * 5, heroRock.x, heroRock.z, len, dp];
+      }
+    `;
+    const { output } = await runTier1OnSource('src/vec2-views.mjs', src);
+    assert.equal(/\bTHREE\./.test(output), false, `leftover THREE.* found:\n${output}`);
+    assert.match(output, /const size = \[renderer\.canvas\.width, renderer\.canvas\.height\];/);
+    assert.match(output, /const out = \(\(v\) => \{ const l = Math\.hypot\(v\[0\], v\[1\]\) \|\| 1; return \[v\[0\] \/ l, v\[1\] \/ l\]; \}\)\(\[heroRock\.x, heroRock\.z\]\);/);
+    assert.match(output, /const side = \[-out\[1\], out\[0\]\];/);
+    assert.match(output, /Math\.hypot\(out\[0\], out\[1\]\)/);
+    assert.match(output, /\(out\[0\] \* side\[0\] \+ out\[1\] \* side\[1\]\)/);
+    assert.match(output, /\[size\[0\], size\[1\], c\[0\] \+ out\[0\] \* 10 - side\[0\] \* 5, c\[1\] \+ out\[1\] \* 10 - side\[1\] \* 5, heroRock\.x, heroRock\.z/);
+  });
+
+  it('35. Wave M4-Feedback-1: lowers DataTexture, Data3DTexture, DepthTexture & classifies WebGLRenderTarget cleanly with 0 leftover THREE tokens', async () => {
+    const src = `
+      import * as THREE from 'three';
+      export function makeBuffers(w, h) {
+        const emptyRefl = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+        emptyRefl.needsUpdate = true;
+        const probeVol = new THREE.Data3DTexture(new Uint16Array(64), 4, 2, 2);
+        probeVol.needsUpdate = true;
+        const hdrRT = new THREE.WebGLRenderTarget(w, h, {
+          type: THREE.HalfFloatType,
+          samples: 4,
+          generateMipmaps: false,
+          depthTexture: new THREE.DepthTexture(w, h, THREE.FloatType),
+        });
+        return { emptyRefl, probeVol, hdrRT };
+      }
+    `;
+    const { output, workItems } = await runTier1OnSource('src/textures-rt.mjs', src, { checkPurity: false });
+    assert.equal(/\bTHREE\./.test(output), false, `leftover THREE.* found:\n${output}`);
+    assert.equal(/needsUpdate/.test(output), false, 'DataTexture.needsUpdate boilerplate should be removed');
+    assert.match(output, /format: 'rgba8unorm', dimension: '2d'/);
+    assert.match(output, /depthOrArrayLayers: 2, format: 'rgba16float', dimension: '3d'/);
+    assert.match(output, /TODO_GELATIN_MIGRATE\(MIG-RT-TEXTURES-RT-L8\)/);
+    assert.match(output, /format: 'rgba16float', mipmaps: false, gpuTexture: true, samples: 4, depthTexture: \{ width: w, height: h, format: 'depth32float', dimension: '2d' \}/);
+    assert.equal(workItems.length, 1);
+    assert.equal(workItems[0].category, 'custom_postfx_pass');
+  });
+
+  it('36. Wave M4-Feedback-1: preferSubpaths emits tree-shakeable @gelatin/engine/{core,geom,viewer} subpath imports', async () => {
+    const src = `
+      import * as THREE from 'three';
+      export async function bootSubpaths(el) {
+        const scene = new THREE.Scene();
+        const v = new THREE.Vector3(1, 2, 3).normalize();
+        const box = new THREE.BoxGeometry(1, 1, 1);
+        const renderer = new THREE.WebGLRenderer({ canvas: el });
+        return { scene, v, box, renderer };
+      }
+    `;
+    const programCtx = await createMigrationProgram({ files: { 'src/subpaths.mjs': src } });
+    const sf = programCtx.getSourceFile('src/subpaths.mjs');
+    const patches = new PatchSet(sf.getFullText());
+    const imports = new Map();
+    const ctx = {
+      sourceFile: sf,
+      ts: programCtx.ts,
+      checker: programCtx.checker,
+      symbolTable: buildSymbolTable(programCtx),
+      patches,
+      imports,
+      workItems: [],
+      diagnostics: [],
+      options: { preferSubpaths: true },
+    };
+    lowerSceneMath(ctx);
+    lowerGeomMat(ctx);
+    assert.deepEqual([...(imports.get('@gelatin/engine/core') ?? [])].sort(), ['createScene', 'vec3']);
+    assert.deepEqual([...(imports.get('@gelatin/engine/viewer') ?? [])].sort(), ['mountViewer']);
+    assert.deepEqual([...(imports.get('@gelatin/engine/geom') ?? [])].sort(), ['bevelBox']);
+    assert.equal(imports.has('@gelatin/engine'), false);
+  });
+
+  it('37. Wave M4-Feedback-2 (#1): single-line if/else/for/while v.set(...) emits comma expression (zero SyntaxError) & setY evaluates receiver once', async () => {
+    const src = `
+      import * as THREE from 'three';
+      export function leafFrame(y, getPos) {
+        const x = new THREE.Vector3();
+        if (Math.abs(y.x) < 0.9) x.set(1, 0, 0);
+        else x.set(0, 0, 1);
+        for (let i = 0; i < 1; i++) x.copy(y);
+        while (false) x.set(0, 1, 0);
+        const flat = getPos().setY(0);
+        return { x, flat };
+      }
+    `;
+    const { output } = await runTier1OnSource('src/leaf-if-else.mjs', src);
+    assert.match(output, /if \(Math\.abs\(y\.x\) < 0\.9\) \(x\[0\] = 1, x\[1\] = 0, x\[2\] = 0\);/);
+    assert.match(output, /else \(x\[0\] = 0, x\[1\] = 0, x\[2\] = 1\);/);
+    assert.match(output, /for \(let i = 0; i < 1; i\+\+\) \(x\[0\] = y\[0\], x\[1\] = y\[1\], x\[2\] = y\[2\]\);/);
+    assert.match(output, /while \(false\) \(x\[0\] = 0, x\[1\] = 1, x\[2\] = 0\);/);
+
+    // Verify setY evaluates side-effecting receiver EXACTLY once at runtime
+    const sideSrc = `
+      import * as THREE from 'three';
+      export function flatten(getVec) {
+        const v = new THREE.Vector3(3, 9, 4);
+        const once = (() => { let calls = 0; const next = () => { calls++; return new THREE.Vector3(1, 5, 2); }; const r = next().setY(0); return { calls, r }; })();
+        v.setY(0);
+        return { v, once };
+      }
+    `;
+    const rSide = await runTier1OnSource('src/sety-once.mjs', sideSrc);
+    const fn = new Function(rSide.output.replace(/^\s*export\s+/m, '') + '\nreturn flatten();');
+    const res = fn();
+    assert.deepEqual(res.v, [3, 0, 4]);
+    assert.equal(res.once.calls, 1, 'setY must evaluate side-effecting receiver strictly once');
+    assert.deepEqual(res.once.r, [1, 0, 2]);
+  });
+
+  it('38. Wave M4-Feedback-2 (#2): new Vector3(...v) / Vector2(...v) / Vector4(...v) preserves arity instead of tripling spread', async () => {
+    const src = `
+      import * as THREE from 'three';
+      export function cloneTuples(pts3, pts2, pt4) {
+        const path = pts3.map((v) => new THREE.Vector3(...v));
+        const uvs = pts2.map((u) => new THREE.Vector2(...u));
+        const q = new THREE.Vector4(...pt4);
+        const splat = new THREE.Vector3(7);
+        return { path, uvs, q, splat };
+      }
+    `;
+    const { output } = await runTier1OnSource('src/spread-vec.mjs', src);
+    assert.equal(output.includes('...v, ...v'), false, `corrupted 9-element spread:\n${output}`);
+    assert.match(output, /pts3\.map\(\(v\) => \[\.\.\.v\]\)/);
+    assert.match(output, /pts2\.map\(\(u\) => \[\.\.\.u\]\)/);
+    assert.match(output, /const q = \[\.\.\.pt4\];/);
+    assert.match(output, /const splat = \[7, 7, 7\];/);
+  });
+
+  it('39. Wave M4-Feedback-2 (#3): BufferGeometry collapse defers past TDZ declarations & population loops cleanly (zero ReferenceError)', async () => {
+    const src = `
+      import * as THREE from 'three';
+      export function buildLeafFan() {
+        const g = new THREE.BufferGeometry();
+        const positions = [];
+        const index = [];
+        positions.push(0, 0, 0, 1, 0, 0, 0, 1, 0);
+        index.push(0, 1, 2);
+        g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        g.setIndex(index);
+        g.computeVertexNormals();
+        return g;
+      }
+    `;
+    const { output } = await runTier1OnSource('src/bufgeom-tdz.mjs', src);
+    assert.match(output, /let g = null;/);
+    const idxDecl = output.indexOf('const index = [];');
+    const rawAssign = output.indexOf('g = raw({ positions: positions, indices: index });');
+    assert.ok(idxDecl > 0 && rawAssign > idxDecl, `raw() must execute strictly AFTER const index = []:\n${output}`);
+    // Live execution proves zero ReferenceError and populated geometry!
+    const { raw } = await import('@gelatin/engine');
+    const body = output.replace(/^\s*import .*;\r?\n/gm, '').replace(/^\s*export\s+/m, '') + '\nreturn buildLeafFan();';
+    const mesh = new Function('raw', body)(raw);
+    assert.equal(mesh.positions.length, 9);
+    assert.equal(mesh.indices.length, 3);
+  });
+
+  it('40. Wave M4-Feedback-2 (#4): PlaneGeometry/TorusGeometry preserve XY (+Z normal) orientation, multi-axis mesh.rotation uses XYZ quat, and extra geometries/curves/parameters lower cleanly', async () => {
+    const src = `
+      import * as THREE from 'three';
+      export function scenePrimitives(pts) {
+        const scene = new THREE.Scene();
+        const sign = new THREE.Mesh(
+          new THREE.PlaneGeometry(4, 2, 2, 1),
+          new THREE.MeshStandardMaterial({ color: 0xffffff }),
+        );
+        sign.rotation.set(0.3, 0.7, 0.2);
+        scene.add(sign);
+        const oct = new THREE.OctahedronGeometry(1, 0);
+        const dod = new THREE.DodecahedronGeometry(1, 0);
+        const shape = new THREE.Shape();
+        shape.moveTo(0, 0);
+        shape.lineTo(1, 0);
+        shape.lineTo(0.5, 1);
+        const sGeo = new THREE.ShapeGeometry(shape);
+        const curve = new THREE.CatmullRomCurve3(pts);
+        const tris = THREE.ShapeUtils.triangulateShape([[0, 0], [1, 0], [1, 1], [0, 1]], []);
+        const imgLoader = new THREE.ImageLoader();
+        const w = sign.mesh?.parameters?.width ?? oct.parameters.radius;
+        return { scene, sign, oct, dod, sGeo, curve, tris, imgLoader, w };
+      }
+    `;
+    const { output } = await runTier1OnSource('src/geom-extras.mjs', src);
+    assert.equal(/\bTHREE\./.test(output), false, `leftover THREE.* found:\n${output}`);
+    assert.match(output, /transformMesh\(plane\(4, 2, 2, 1\), mat4\.fromTRS\(null, \[Math\.PI \/ 2, 0, 0\]\)\)/);
+    assert.match(output, /parameters: \{ width: 4, height: 2/);
+    assert.match(output, /quat: \(\(x, y, z\) =>/);
+    assert.match(output, /sphere\(1, 4, 2\)/);
+    assert.match(output, /sphere\(1, 6, 4\)/);
+    assert.match(output, /extrude2D\(/);
+    assert.match(output, /getPoints\(divisions = 32\)/);
+    assert.match(output, /createImageBitmap/);
+
+    // Live runtime math check against real @gelatin/engine: PlaneGeometry normal MUST be [0, 0, +1]!
+    const { plane, torus, transformMesh, mat4 } = await import('@gelatin/engine');
+    const pl = transformMesh(plane(4, 2, 1, 1), mat4.fromTRS(null, [Math.PI / 2, 0, 0]));
+    assert.ok(Math.abs(pl.normals[0]) < 1e-5 && Math.abs(pl.normals[1]) < 1e-5 && Math.abs(pl.normals[2] - 1) < 1e-5,
+      `expected vertical PlaneGeometry normal [0,0,+1], got [${pl.normals.slice(0, 3)}]`);
+    const to = transformMesh(torus(2, 0.3, 16, 8), mat4.fromTRS(null, [Math.PI / 2, 0, 0]));
+    assert.ok(to.bounds.max[1] > 2.0 && to.bounds.max[2] < 0.35, `expected XY-plane TorusGeometry bounds, got ${JSON.stringify(to.bounds)}`);
+  });
+
+  it('41. Wave M4-Feedback-2 (#5a): complete Vector3/Color OOP chains, namespace aliases, optional chaining ?.[0], and bare c.setHex(h) assignment', async () => {
+    const src = `
+      import * as T from 'three';
+      const V = T.Vector3;
+      const C = T.Color;
+      export function oopChains(q, attr, rows, maybeVec) {
+        const a = new V(1, 2, 3);
+        const fromA = new V().fromArray(rows, 3);
+        const fromAttr = new V().fromBufferAttribute(attr, 2);
+        const rotQ = a.clone().applyQuaternion(q);
+        const rotE = a.clone().applyEuler(new T.Euler(0.2, 0.4, 0.1, 'XYZ'));
+        a.toArray(rows, 0);
+        const c = new C();
+        c.setHex(0xff8800);
+        const srgb = c.clone().multiplyScalar(0.5).convertLinearToSRGB();
+        const mx = (maybeVec as T.Vector3 | undefined)?.x ?? 0;
+        return { fromA, fromAttr, rotQ, rotE, c, srgb, mx };
+      }
+    `;
+    const { output } = await runTier1OnSource('src/oop-chains.ts', src);
+    assert.equal(/\bT\./.test(output), false, `leftover namespace T.*:\n${output}`);
+    assert.equal(/\bconst V =/.test(output), false, 'pure Three constructor alias should be removed');
+    assert.match(output, /let c = \[1, 1, 1\];/);
+    assert.match(output, /c = parseColorLinear\('#ff8800'\);/);
+    assert.match(output, /linearToSrgb\(/);
+    assert.match(output, /\?\.\[0\]/);
+    assert.match(output, /_a\[_i \* 3\]/);
+    assert.match(output, /_t\[_o\] = _v\[0\]/);
+  });
+
+  it('42. Wave M4-Feedback-2 (#5b): BufferGeometry/BufferAttribute loops, DataTexture.image.data, and typed InstancedMesh.setColorAt()', async () => {
+    const src = `
+      import * as THREE from 'three';
+      export function processMesh(g: THREE.BufferGeometry, tex: THREE.DataTexture, inst: THREE.InstancedMesh) {
+        const pos = g.attributes.position;
+        for (let i = 0; i < pos.count; i++) {
+          const x = pos.getX(i);
+          const y = pos.getY(i);
+          const z = pos.getZ(i);
+          pos.setXYZ(i, x, y + 1, z);
+        }
+        pos.needsUpdate = true;
+        g.computeVertexNormals();
+        const box = g.boundingBox;
+        const bytes = tex.image.data;
+        inst.setColorAt(0, new THREE.Color(0x44aa22));
+        return { box, bytes };
+      }
+    `;
+    const { output } = await runTier1OnSource('src/attr-loops.ts', src);
+    assert.match(output, /const pos = g\.positions;/);
+    assert.match(output, /for \(let i = 0; i < \(pos\.length \/ 3\); i\+\+\)/);
+    assert.match(output, /pos\[\(i\) \* 3\]/);
+    assert.match(output, /pos\[\(i\) \* 3 \+ 1\]/);
+    assert.match(output, /pos\[\(i\) \* 3 \+ 2\]/);
+    assert.match(output, /pos\[_o\] = x, pos\[_o \+ 1\] = y \+ 1, pos\[_o \+ 2\] = z/);
+    assert.equal(/needsUpdate/.test(output), false);
+    assert.match(output, /computeNormals\(g\)/);
+    assert.match(output, /\(g\.bounds \?\? computeBounds\(g\.positions\)\)/);
+    assert.match(output, /const bytes = tex\.data;/);
+    assert.match(output, /inst\.tints\[\(0\) \* 3\] = _c\[0\]/);
+  });
+
+  it('43. Wave M4-Feedback-3 (#1): rewrites dynamic channel loops (["r","g","b"], ["x","y","z"], ["x","y"]) over lowered Color/Vec tuples to numeric indices without touching plain objects', async () => {
+    const src = `
+      import * as T from 'three';
+      export function channelLoops(p) {
+        const young = new T.Color(p.youngBark);
+        const old = new T.Color(p.bark);
+        for (const c of ['r', 'g', 'b']) young[c] = Math.min(5, young[c] / Math.max(0.025, old[c]));
+        const hexCol = new T.Color(0x808080);
+        for (const ch of ['r', 'g', 'b']) hexCol[ch] *= 0.5;
+        const v3 = new T.Vector3(1, 2, 3);
+        for (const k of ['x', 'y', 'z']) v3[k] *= 2;
+        const v2 = new T.Vector2(4, 5);
+        ['x', 'y'].forEach((k) => { v2[k] += 1; });
+        const plain = { r: 1, g: 2, b: 3 };
+        for (const c of ['r', 'g', 'b']) plain[c] += 10;
+        return { young, hexCol, v3, v2, plain };
+      }
+    `;
+    const { output, stats } = await runTier1OnSource('src/channel-loops.mjs', src);
+    assert.equal(stats['scene-math'].channelLoopsLowered, 4);
+    assert.match(output, /for \(const c of \[0, 1, 2\]\) young\[c\] = Math\.min\(5, young\[c\] \/ Math\.max\(0\.025, old\[c\]\)\);/);
+    assert.match(output, /const hexCol = parseColorLinear\('#808080'\);/);
+    assert.match(output, /for \(const ch of \[0, 1, 2\]\) hexCol\[ch\] \*= 0\.5;/);
+    assert.match(output, /for \(const k of \[0, 1, 2\]\) v3\[k\] \*= 2;/);
+    assert.match(output, /\[0, 1\]\.forEach\(\(k\) => \{ v2\[k\] \+= 1; \}\);/);
+    // Plain non-Three object loop MUST stay untouched!
+    assert.match(output, /for \(const c of \['r', 'g', 'b'\]\) plain\[c\] \+= 10;/);
+
+    // Live runtime execution proof: numeric array indices mutate cleanly with ZERO stray string keys!
+    const { parseColorLinear } = await import('@gelatin/engine');
+    const body = output.replace(/^\s*import .*;\r?\n/gm, '').replace(/^\s*export\s+/m, '') + '\nreturn channelLoops({ youngBark: "#ffffff", bark: "#808080" });';
+    const res = new Function('parseColorLinear', body)(parseColorLinear);
+    assert.deepEqual(res.v3, [2, 4, 6]);
+    assert.deepEqual(res.v2, [5, 6]);
+    assert.equal(res.young.r, undefined, 'must not write string property "r" onto Color array');
+    assert.ok(res.young[0] > 1 && res.hexCol[0] > 0 && res.hexCol[0] < 0.2, `expected valid linear RGB arrays, got ${JSON.stringify(res)}`);
+    assert.deepEqual(res.plain, { r: 11, g: 12, b: 13 });
+  });
+
+  it('44. Wave M4-Feedback-3 (#2): detects WebGLRenderer({ alpha: true }) and NoToneMapping -> alphaMode:"premultiplied" & toneMapping:"none"', async () => {
+    const alphaSrc = `
+      import * as THREE from 'three';
+      export async function bootStudio(el) {
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(28, 1, 0.1, 200);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        el.appendChild(renderer.domElement);
+        return renderer;
+      }
+    `;
+    const rAlpha = await runTier1OnSource('src/alpha-studio.mjs', alphaSrc);
+    assert.match(rAlpha.output, /await mountViewer\(el, scene, \{ quality: 'cinema', msaa: 4, alphaMode: 'premultiplied', environment: \{ toneMapping: 'none' \}, camera: camera \}\)/);
+
+    const noTmSrc = `
+      import * as THREE from 'three';
+      export async function bootNoTm(canvas) {
+        const scene = new THREE.Scene();
+        const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+        renderer.toneMapping = THREE.NoToneMapping;
+        return renderer;
+      }
+    `;
+    const rNoTm = await runTier1OnSource('src/no-tonemap.mjs', noTmSrc);
+    assert.match(rNoTm.output, /await mountViewer\(canvas, scene, \{ quality: 'cinema', msaa: 1, environment: \{ toneMapping: 'none' \} \}\)/);
+    assert.equal(/NoToneMapping/.test(rNoTm.output), false);
   });
 });

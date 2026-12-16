@@ -10,7 +10,10 @@ import {
   emitPatch,
   emitRemoveLine,
   getThreeBindingInfo,
+  getDuckTypedParamsForFile,
+  collectLocalThreeTypes,
   resolveThreeCtorName,
+  resolveExprThreeType,
   lowerVec3Expression,
   lowerColorExpression,
 } from './tier1-scene-math.mjs';
@@ -46,6 +49,8 @@ function isTranslationOnlyMatrixCall(ts, stmtText) {
 export function lowerInstancing(ctx) {
   const { sourceFile, ts, checker } = ctx;
   const bindings = getThreeBindingInfo(sourceFile, ts);
+  const duckTypedParams = getDuckTypedParamsForFile(ctx);
+  const localTypes = collectLocalThreeTypes(sourceFile, ts, checker, bindings, duckTypedParams);
   const stats = {
     staticInstancedLowered: 0,
     dynamicPositionInstancedLowered: 0,
@@ -56,6 +61,7 @@ export function lowerInstancing(ctx) {
 
   // Pass 1: Discover all `InstancedMesh` declarations and classify static vs dynamic + tint usage
   const instMeshes = new Map(); // varName -> info
+  const externalSetColorCalls = []; // { stmt, recvText } for typed/duck-typed InstancedMesh parameters
 
   const discover = (node) => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isNewExpression(node.initializer)) {
@@ -86,9 +92,7 @@ export function lowerInstancing(ctx) {
   };
   discover(sourceFile);
 
-  if (instMeshes.size === 0) return stats;
-
-  // Pass 2: Inspect every reference to each InstancedMesh variable across the file
+  // Pass 2: Inspect every reference to each InstancedMesh variable (and typed/duck-typed InstancedMesh params) across the file
   const inspect = (node) => {
     // `inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage)`
     if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && ts.isPropertyAccessExpression(node.expression.expression)) {
@@ -136,6 +140,11 @@ export function lowerInstancing(ctx) {
             info.hasNonTranslationUpdate = true;
           }
           info.setColorCalls.push({ stmt: node, perFrame });
+        }
+      } else if (method === 'setColorAt' && args.length >= 2) {
+        const recvType = resolveExprThreeType(callee.expression, ts, checker, bindings, localTypes, duckTypedParams, sourceFile);
+        if (recvType === 'InstancedMesh') {
+          externalSetColorCalls.push({ stmt: node, recvText: callee.expression.getText(sourceFile) });
         }
       }
     }
@@ -250,10 +259,19 @@ export function lowerInstancing(ctx) {
     for (const { stmt } of info.setColorCalls) {
       const args = stmt.expression.arguments;
       const idx = args[0].getText(sourceFile);
-      const colExpr = lowerColorExpression(args[1], ctx, bindings);
-      const needsParse = !colExpr.startsWith('[');
-      if (needsParse) addImport(ctx, '@gelatin/engine', 'parseColorLinear');
-      const resolvedCol = needsParse ? `parseColorLinear(${colExpr}) ?? [1, 1, 1]` : colExpr;
+      const colExpr = lowerColorExpression(args[1], ctx, bindings, localTypes, duckTypedParams);
+      const isArrayLit = colExpr.startsWith('[');
+      const isStringLit = /^['"]/.test(colExpr);
+      let resolvedCol;
+      if (isArrayLit) {
+        resolvedCol = colExpr;
+      } else if (isStringLit) {
+        addImport(ctx, '@gelatin/engine', 'parseColorLinear');
+        resolvedCol = `parseColorLinear(${colExpr}) ?? [1, 1, 1]`;
+      } else {
+        addImport(ctx, '@gelatin/engine', 'parseColorLinear');
+        resolvedCol = `Array.isArray(${colExpr}) ? ${colExpr} : (parseColorLinear(${colExpr}) ?? [1, 1, 1])`;
+      }
       const rep = `{ const _c = ${resolvedCol}; ${id}.tints[(${idx}) * 3] = _c[0]; ${id}.tints[(${idx}) * 3 + 1] = _c[1]; ${id}.tints[(${idx}) * 3 + 2] = _c[2]; }`;
       if (emitPatch(ctx, stmt.getStart(sourceFile), stmt.getEnd(), rep, `instancing:setColorAt-tint:${id}`)) {
         stats.setColorAtLowered++;
@@ -272,6 +290,29 @@ export function lowerInstancing(ctx) {
       } else {
         emitRemoveLine(ctx, stmt.getStart(sourceFile), stmt.getEnd(), `instancing:remove-needsUpdate:${id}`);
       }
+    }
+  }
+
+  // Lower `inst.setColorAt(i, color)` on typed/duck-typed InstancedMesh parameters passed across module boundaries
+  for (const { stmt, recvText } of externalSetColorCalls) {
+    const args = stmt.expression.arguments;
+    const idx = args[0].getText(sourceFile);
+    const colExpr = lowerColorExpression(args[1], ctx, bindings, localTypes, duckTypedParams);
+    const isArrayLit = colExpr.startsWith('[');
+    const isStringLit = /^['"]/.test(colExpr);
+    let resolvedCol;
+    if (isArrayLit) {
+      resolvedCol = colExpr;
+    } else if (isStringLit) {
+      addImport(ctx, '@gelatin/engine', 'parseColorLinear');
+      resolvedCol = `parseColorLinear(${colExpr}) ?? [1, 1, 1]`;
+    } else {
+      addImport(ctx, '@gelatin/engine', 'parseColorLinear');
+      resolvedCol = `Array.isArray(${colExpr}) ? ${colExpr} : (parseColorLinear(${colExpr}) ?? [1, 1, 1])`;
+    }
+    const rep = `{ const _c = ${resolvedCol}; if (!${recvText}.tints) ${recvText}.tints = new Float32Array(${recvText}.count * 3).fill(1); ${recvText}.tints[(${idx}) * 3] = _c[0]; ${recvText}.tints[(${idx}) * 3 + 1] = _c[1]; ${recvText}.tints[(${idx}) * 3 + 2] = _c[2]; }`;
+    if (emitPatch(ctx, stmt.getStart(sourceFile), stmt.getEnd(), rep, `instancing:param-setColorAt:${recvText}`)) {
+      stats.setColorAtLowered++;
     }
   }
 

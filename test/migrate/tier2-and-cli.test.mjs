@@ -1037,3 +1037,83 @@ export const fxMat = new THREE.RawShaderMaterial({
     fs.rmSync(tmpOut, { recursive: true, force: true });
   }
 });
+
+test('34. Wave M4-Feedback-2 E2E: migrateThreeRepo lowers zero-Three duck-typed helper modules & records legacy script/HTML IR work items', async () => {
+  const res = await migrateThreeRepo(
+    {
+      repoName: 'duck-and-hygiene-app',
+      files: {
+        'package.json': JSON.stringify({
+          name: 'duck-and-hygiene-app',
+          dependencies: { three: '^0.187.0', 'three-mesh-bvh': '^0.10.1' },
+          devDependencies: { '@comfyorg/fbx-exporter-three': '1.0.2', vite: '^8.4.1' },
+        }, null, 2),
+        'editor/standalone.js': `import { readFileSync } from 'node:fs';\nexport const lic = readFileSync('node_modules/three/LICENSE', 'utf8');\n`,
+        'index.html': `<!doctype html><html><body><script type="module">${'/*x*/'.repeat(250)} const __THREE__ = "187"; class WebGLRenderer {}</script></body></html>`,
+        'src/rocks/field.js': `
+          export function project(u, v, out) {
+            return out.set(1, v, -u).multiplyScalar(0.5);
+          }
+        `,
+        'src/rocks/main.js': `
+          import * as T from 'three';
+          import { project } from './field.js';
+          export function sample(u, v) {
+            return project(u, v, new T.Vector3());
+          }
+        `,
+      },
+    },
+    { dryRun: true, emitIr: true },
+  );
+
+  assert.equal(validateMigrateIr(res.ir).valid, true);
+  assert.equal(res.ir.metadata.duckTypedParamsPropagated, 1);
+
+  const fieldOut = res.files.find((f) => f.file === 'src/rocks/field.js');
+  assert.ok(fieldOut?.changed, 'zero-Three duck-typed helper module must be automatically lowered');
+  assert.match(fieldOut.text, /import \{ vec3 \} from '@gelatin\/engine';/);
+  assert.match(fieldOut.text, /return vec3\.scale\(\[1, v, -u\], 0\.5\);/);
+
+  const mainOut = res.files.find((f) => f.file === 'src/rocks/main.js');
+  assert.match(mainOut.text, /return project\(u, v, \[0, 0, 0\]\);/);
+
+  // Both legacy build script and prebuilt HTML must be cleanly flagged in gelatin-migrate.ir.json!
+  assert.ok(res.ir.workItems.some((w) => w.id === 'MIG-BUILD-SCRIPT-STANDALONE'), JSON.stringify(res.ir.workItems));
+  assert.ok(res.ir.workItems.some((w) => w.id === 'MIG-PREBUILT-HTML-INDEX'), JSON.stringify(res.ir.workItems));
+
+  // Transitive Three.js packages stripped from package.json
+  const pkgOut = res.configs.find((c) => c.file === 'package.json');
+  assert.equal(pkgOut.pkg.dependencies['three-mesh-bvh'], undefined);
+  assert.equal(pkgOut.pkg.devDependencies['@comfyorg/fbx-exporter-three'], undefined);
+});
+
+test('35. Wave M4-Feedback-Ship: migrateThreeRepo flags CubeCamera PMREM bakes cleanly in gelatin-migrate.ir.json (and detects real tokyo-platform illumination.ts)', async () => {
+  const res = await migrateThreeRepo(
+    {
+      repoName: 'station-pmrem-app',
+      files: {
+        'src/illumination.ts': `
+          import * as T from 'three';
+          import { CubeRenderTarget, PMREMGenerator, type WebGPURenderer } from 'three/webgpu';
+          export function bakeStation(scene: T.Scene, renderer: WebGPURenderer, filter: PMREMGenerator) {
+            const cube = new CubeRenderTarget(384, { type: T.HalfFloatType });
+            const capture = new T.CubeCamera(0.05, 385, cube);
+            capture.position.set(2, 1.57, 8.4);
+            capture.update(renderer as any, scene);
+            filter.fromCubemap(cube.texture);
+            return cube;
+          }
+        `,
+      },
+    },
+    { dryRun: true, emitIr: true },
+  );
+
+  assert.equal(validateMigrateIr(res.ir).valid, true);
+  assert.equal(res.ir.metadata.recognizers.cubePmremProbes, 1);
+  const cubeWork = res.ir.workItems.find((w) => w.id.startsWith('MIG-CUBE-PMREM-ILLUMINATION-'));
+  assert.ok(cubeWork, `expected MIG-CUBE-PMREM work item, got ${JSON.stringify(res.ir.workItems)}`);
+  assert.ok(cubeWork.legacyConstructs.some((c) => c.includes('2, 1.57, 8.4')), JSON.stringify(cubeWork.legacyConstructs));
+  assert.ok(res.ir.framePassDag.some((n) => n.id.startsWith('cube_pmrem_')));
+});

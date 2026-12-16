@@ -8,6 +8,7 @@ const RT_TYPES = new Set([
   'WebGLRenderTarget',
   'RenderTarget',
   'WebGLCubeRenderTarget',
+  'CubeRenderTarget',
   'WebGL3DRenderTarget',
   'WebGLArrayRenderTarget',
 ]);
@@ -234,6 +235,7 @@ export function analyzePassGraph(programCtx) {
   const pingPongLoops = [];
   const composers = [];
   const readbacks = [];
+  const cubeProbes = [];
   const patterns = new Set();
 
   for (const sf of sourceFiles) {
@@ -246,6 +248,7 @@ export function analyzePassGraph(programCtx) {
     const quadOrMatReads = new Map();  // varName/this.name -> Set<{ targetId, attachment }>
     const helperPassMeta = new Map();  // fn/method name -> { targetParamIdx, matParamIdx, srcParamIdx }
     const quadRenderWrappers = new Set(); // varNames holding FullscreenQuad / QuadMesh instances
+    const fileCubeProbes = new Map();  // varName -> cubeProbe record
 
     const registerTarget = (rec) => {
       if (targetsById.has(rec.id)) {
@@ -324,11 +327,86 @@ export function analyzePassGraph(programCtx) {
           });
           patterns.add('composer-chain');
         }
+
+        // CubeCamera allocation (`new THREE.CubeCamera(near, far, cubeRenderTarget)`)
+        if (threeName === 'CubeCamera' || /\bCubeCamera\b/.test(exprText)) {
+          const bind = findAllocationBinding(ts, node);
+          const { line } = getLineAndCol(sf, node.getStart(sf));
+          const name = bind.name ?? `cubeCam_L${line}`;
+          const probe = {
+            id: `${relFile}::${stripThisPrefix(name)}`,
+            name,
+            kind: 'CubeCamera',
+            file: relFile,
+            line,
+            nearExpr: node.arguments?.[0]?.getText(sf) ?? null,
+            farExpr: node.arguments?.[1]?.getText(sf) ?? null,
+            targetName: node.arguments?.[2] ? exprRootName(ts, node.arguments[2]) : null,
+            position: null,
+            hasUpdateCall: false,
+            hasPmremPrefilter: false,
+          };
+          cubeProbes.push(probe);
+          fileCubeProbes.set(name, probe);
+          fileCubeProbes.set(stripThisPrefix(name), probe);
+          patterns.add('cube-pmrem-bake');
+        }
       }
 
       ts.forEachChild(node, collectDeclarations);
     }
     collectDeclarations(sf);
+
+    // Track `cubeCam.position.set(x, y, z)`, `cubeCam.update(renderer, scene)`, and `pmrem.fromCubemap/fromScene(...)`
+    function collectCubeProbeOps(node) {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+        const method = node.expression.name.text;
+        const recv = node.expression.expression;
+        const args = node.arguments ?? [];
+
+        if (method === 'set' && args.length >= 3 && ts.isPropertyAccessExpression(recv) && recv.name.text === 'position') {
+          const root = exprRootName(ts, recv.expression);
+          const probe = root ? (fileCubeProbes.get(root) ?? fileCubeProbes.get(stripThisPrefix(root))) : null;
+          if (probe) {
+            probe.position = [args[0].getText(sf), args[1].getText(sf), args[2].getText(sf)];
+          }
+        } else if (method === 'update' && args.length >= 2) {
+          const root = exprRootName(ts, recv);
+          const probe = root ? (fileCubeProbes.get(root) ?? fileCubeProbes.get(stripThisPrefix(root))) : null;
+          if (probe) probe.hasUpdateCall = true;
+        } else if (method === 'fromCubemap' || method === 'fromScene') {
+          const recvType = checker.getTypeAtLocation(recv);
+          const resolved = resolveThreeTypeFromType(ts, checker, isFromThreeDeclaration, recvType);
+          const recvText = recv.getText(sf);
+          const isPmrem = resolved?.threeType === 'PMREMGenerator' || /pmrem|filter/i.test(recvText);
+          if (isPmrem) {
+            if (fileCubeProbes.size > 0) {
+              for (const p of fileCubeProbes.values()) p.hasPmremPrefilter = true;
+            } else {
+              const { line } = getLineAndCol(sf, node.getStart(sf));
+              const probe = {
+                id: `${relFile}::pmrem_${method}_L${line}`,
+                name: `${recvText}.${method}`,
+                kind: `PMREMGenerator.${method}`,
+                file: relFile,
+                line,
+                nearExpr: null,
+                farExpr: null,
+                targetName: args[0] ? exprRootName(ts, args[0]) : null,
+                position: null,
+                hasUpdateCall: false,
+                hasPmremPrefilter: true,
+              };
+              cubeProbes.push(probe);
+              fileCubeProbes.set(probe.name, probe);
+              patterns.add('cube-pmrem-bake');
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, collectCubeProbeOps);
+    }
+    collectCubeProbeOps(sf);
 
     // Collect RenderTargets (both direct `new *RenderTarget(...)` and factory calls `makeTarget(...)`)
     let anonRtIdx = 0;
@@ -348,7 +426,8 @@ export function analyzePassGraph(programCtx) {
           if (!bind.isFactoryReturn) {
             const { line } = getLineAndCol(sf, node.getStart(sf));
             const name = bind.name ?? `rt_${++anonRtIdx}`;
-            const optsArg = kind === 'WebGLCubeRenderTarget' ? node.arguments?.[1] : node.arguments?.[2];
+            const isCubeRt = kind === 'WebGLCubeRenderTarget' || kind === 'CubeRenderTarget';
+            const optsArg = isCubeRt ? node.arguments?.[1] : node.arguments?.[2];
             const meta = extractRtOptions(ts, optsArg, localObjects, sf);
             registerTarget({
               id: `${relFile}::${stripThisPrefix(name)}`,
@@ -359,7 +438,7 @@ export function analyzePassGraph(programCtx) {
               isArray: bind.isArray,
               arrayLength: bind.arrayLength,
               widthExpr: node.arguments?.[0]?.getText(sf) ?? null,
-              heightExpr: kind === 'WebGLCubeRenderTarget' ? (node.arguments?.[0]?.getText(sf) ?? null) : (node.arguments?.[1]?.getText(sf) ?? null),
+              heightExpr: isCubeRt ? (node.arguments?.[0]?.getText(sf) ?? null) : (node.arguments?.[1]?.getText(sf) ?? null),
               ...meta,
             });
           }
@@ -1204,6 +1283,7 @@ export function analyzePassGraph(programCtx) {
   pingPongLoops.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
   composers.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
   readbacks.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  cubeProbes.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
 
   return {
     targets,
@@ -1212,6 +1292,7 @@ export function analyzePassGraph(programCtx) {
     pingPongLoops,
     composers,
     readbacks,
+    cubeProbes,
     patterns: [...patterns].sort(),
     summary: {
       targetCount: targets.length,
@@ -1220,6 +1301,7 @@ export function analyzePassGraph(programCtx) {
       pingPongLoopCount: pingPongLoops.length,
       composerCount: composers.length,
       readbackCount: readbacks.length,
+      cubeProbeCount: cubeProbes.length,
       patterns: [...patterns].sort(),
     },
   };

@@ -16,8 +16,13 @@ import { matchWboitAndMirrorPasses } from './recognizers/wboit-mirror-matcher.mj
 import { liftTslMaterials } from './lowerers/tier2-tsl-lifter.mjs';
 import { liftGlslShadersAot } from './lowerers/tier2-glsl-aot.mjs';
 import { PatchSet, applyTextPatches, planImportEdits } from './codegen/patch-emitter.mjs';
-import { rewritePackageJson, rewriteTsConfig, rewriteViteConfig } from './codegen/pkg-bundler-rewriter.mjs';
-import { buildMigrateIr, createPassDagNode, serializeMigrateIr } from './ir/schema.mjs';
+import {
+  rewritePackageJson,
+  rewriteTsConfig,
+  rewriteViteConfig,
+  scanLegacyBuildScriptsAndHtml,
+} from './codegen/pkg-bundler-rewriter.mjs';
+import { buildMigrateIr, createPassDagNode, createWorkItem, formatBlockingMarker, serializeMigrateIr } from './ir/schema.mjs';
 import { lintNativePurity, lintSourceText } from './ir/purity-linter.mjs';
 
 const COPY_SKIP_DIRS = new Set([
@@ -182,10 +187,11 @@ export async function migrateThreeRepo(input, opts = {}) {
   const symbolTable = buildSymbolTable(programCtx);
   const passDag = analyzePassGraph(programCtx);
 
-  // 2. Whole-Program Pass-DAG Recognizers
+  // 2. Whole-Program Pass-DAG Recognizers & Build-Script / Prebuilt-HTML Hygiene Scan
   const oceanRes = matchOceanFftPasses(passDag, programCtx);
   const postfxRes = matchPostFxPasses(passDag, programCtx);
   const wboitMirrorRes = matchWboitAndMirrorPasses(passDag, programCtx);
+  const scriptHtmlScan = scanLegacyBuildScriptsAndHtml(input);
 
   // 3. Load available Tier-1 lowerers (M3-A) alongside our Tier-2 lifters (M3-B)
   const tier1Lowerers = opts.skipTier1 ? [] : await loadOptionalTier1Lowerers();
@@ -194,7 +200,44 @@ export async function migrateThreeRepo(input, opts = {}) {
     ...oceanRes.workItems,
     ...postfxRes.workItems,
     ...wboitMirrorRes.workItems,
+    ...scriptHtmlScan.workItems,
   ];
+  const cubeProbeDagNodes = [];
+  for (const probe of passDag.cubeProbes ?? []) {
+    const slug = probe.file
+      .replace(/^.*\//, '')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^A-Za-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .toUpperCase()
+      .slice(0, 18) || 'PROBE';
+    const workId = `MIG-CUBE-PMREM-${slug}-L${probe.line}`;
+    const posNote = probe.position ? ` at [${probe.position.join(', ')}]` : '';
+    const constructs = [`${probe.kind}${posNote}`];
+    if (probe.hasPmremPrefilter) constructs.push('PMREMGenerator.fromCubemap/fromScene');
+    allWorkItems.push(createWorkItem({
+      id: workId,
+      category: 'custom_postfx_pass',
+      files: [probe.file],
+      legacyConstructs: constructs,
+      targetGelatinApi: [
+        '@gelatin/engine/viewer#renderToTexture (6 cubemap faces at boot)',
+        '@gelatin/engine/compute#defineComputeGraph (GGX PMREM prefilter)',
+      ],
+      invariants: ['boot_time_6face_cubemap_capture', 'ggx_pmrem_prefilter', 'zero_per_frame_cost'],
+      blockingGate0Marker: formatBlockingMarker(workId),
+      notes: `6-face ${probe.kind}${posNote} environment probe bake detected; capture 6 faces via viewer.renderToTexture() once at boot and GGX-prefilter into a cube PMREM texture so metallic/glass IBL reflections are never silently dropped.`,
+    }));
+    cubeProbeDagNodes.push(createPassDagNode({
+      id: `cube_pmrem_${probe.file.replace(/[^A-Za-z0-9_]/g, '_')}_L${probe.line}`,
+      legacyPasses: 6 + (probe.hasPmremPrefilter ? 6 : 0),
+      producers: [],
+      consumers: [probe.id],
+      matchedSubsystem: null,
+      recommendedPrimitive: '@gelatin/engine/viewer#renderToTexture (6 faces) + GGX PMREM compute',
+      status: 'tier3_work_item',
+    }));
+  }
   const allDiagnostics = [];
   const emittedFiles = new Map(); // relPath -> text (.wgsl.mjs etc.)
   const fileResults = [];
@@ -208,7 +251,14 @@ export async function migrateThreeRepo(input, opts = {}) {
     const fileSym = symbolTable.byFile[relFile];
     const originalText = sf.getFullText();
 
-    if (!fileSym || (fileSym.imports.length === 0 && fileSym.constructors.length === 0 && fileSym.classes.length === 0 && fileSym.methodCalls.length === 0)) {
+    if (
+      !fileSym ||
+      (fileSym.imports.length === 0 &&
+        fileSym.constructors.length === 0 &&
+        fileSym.classes.length === 0 &&
+        fileSym.methodCalls.length === 0 &&
+        (fileSym.duckTypedParams?.length ?? 0) === 0)
+    ) {
       fileResults.push({
         file: relFile,
         changed: false,
@@ -243,15 +293,15 @@ export async function migrateThreeRepo(input, opts = {}) {
     const tslRes = liftTslMaterials(ctx);
     const glslRes = await liftGlslShadersAot(ctx);
 
-    // Tier-1 lowerers into a staging PatchSet so inner sub-spans inside lifted Tier-2 nodes never collide
-    let tier1EditCount = 0;
+    // Tier-1 lowerers share ONE staging PatchSet so nested-span superseding in `emitPatch`
+    // works cleanly across lowerSceneMath / lowerGeomMat / lowerInstancing while Tier-2 outer spans stay protected
+    const tier1StagePatches = new PatchSet(originalText);
+    const t1Ctx = { ...ctx, patches: tier1StagePatches };
     for (const lowerer of tier1Lowerers) {
-      const stagePatches = new PatchSet(originalText);
-      const t1Ctx = { ...ctx, patches: stagePatches };
       await lowerer.run(t1Ctx);
-      const merged = mergeNonOverlappingEdits(patches, stagePatches.edits);
-      tier1EditCount += merged.accepted.length;
     }
+    const merged = mergeNonOverlappingEdits(patches, tier1StagePatches.edits);
+    const tier1EditCount = merged.accepted.length;
 
     // Plan deduplicated ESM import rewrites (strip all `three*` & `@gelatin/three-bridge*`, add used `@gelatin/engine*` / `.wgsl.mjs`)
     const importPlan = planImportEdits(sf, ts, {
@@ -342,6 +392,7 @@ export async function migrateThreeRepo(input, opts = {}) {
     ...oceanRes.dagNodes,
     ...postfxRes.dagNodes,
     ...wboitMirrorRes.dagNodes,
+    ...cubeProbeDagNodes,
   ];
   // Also summarize unmatched standalone render-target pass files into the DAG if present
   const coveredFiles = new Set([
@@ -383,11 +434,14 @@ export async function migrateThreeRepo(input, opts = {}) {
     workItems: dedupWorkItems,
     metadata: {
       tier1LowerersActive: tier1Lowerers.map((l) => l.name),
+      duckTypedParamsPropagated: symbolTable.duckTypedSites?.length ?? 0,
+      buildScriptAndHtmlFindings: scriptHtmlScan.findings,
       recognizers: {
         oceanFft: oceanRes.matches.length,
         postFx: postfxRes.matches.length,
         wboit: wboitMirrorRes.wboitMatches.length,
         planarMirror: wboitMirrorRes.mirrorMatches.length,
+        cubePmremProbes: passDag.cubeProbes?.length ?? 0,
       },
       mountViewerOptions: postfxRes.mountViewerOptions,
       passReduction: {

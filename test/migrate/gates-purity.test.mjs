@@ -678,4 +678,99 @@ describe('Wave M2-A — Gate 3 Dual-Oracle (native-cinema vs parity-1to1)', () =
       assert.ok(src.includes("C:\\\\Users\\\\ianca\\\\Desktop\\\\Gelatin"), 'ENGINE_ROOT should point to Desktop\\Gelatin');
     }
   });
+
+  it('25. Wave M4-Feedback-1: lintDependencies ignores linked file:../Gelatin devDependencies while still rejecting root devDeps & installed three', () => {
+    const cleanLinked = makeTempRepo({
+      'package.json': { name: 'native-water', dependencies: { '@gelatin/engine': 'file:../Gelatin' } },
+      'package-lock.json': {
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'native-water', dependencies: { '@gelatin/engine': 'file:../Gelatin' } },
+          '../Gelatin': { name: '@gelatin/engine', version: '1.4.0', devDependencies: { three: '^0.187.0', esbuild: '^0.25.0' } },
+          'node_modules/@gelatin/engine': { resolved: '../Gelatin', link: true },
+        },
+      },
+    });
+    const dirtyRootDev = makeTempRepo({
+      'package.json': { name: 'bad-root', dependencies: { '@gelatin/engine': 'file:../Gelatin' } },
+      'package-lock.json': {
+        lockfileVersion: 3,
+        packages: {
+          '': { devDependencies: { '@types/three': '^0.187.0' } },
+          '../Gelatin': { dependencies: { three: '^0.187.0' } },
+        },
+      },
+    });
+    try {
+      assert.deepEqual(lintDependencies(cleanLinked), [], 'linked ../Gelatin devDependencies must not false-positive');
+      const v = lintDependencies(dirtyRootDev);
+      assert.equal(v.filter((x) => x.rule === 'forbidden-lockfile-dep').length, 2, 'must still reject root devDeps and non-root runtime dependencies');
+    } finally {
+      fs.rmSync(cleanLinked, { recursive: true, force: true });
+      fs.rmSync(dirtyRootDev, { recursive: true, force: true });
+    }
+  });
+
+  it('26. Wave M4-Feedback-1: lintDistBundles exempts Gelatin lazy webgl2 fallback chunk from dist-runtime-glsl without weakening user GLSL or Three checks', () => {
+    const dir = makeTempRepo({
+      'dist/assets/index-abc.js': 'export const ok = 1;\n',
+      'dist/assets/webgl2-lKdKXMOH.js': `
+        const head = \`#version 300 es
+        layout(std140) uniform FrameBlock{vec4 E[16];};
+        uniform sampler2D uAnisoMap;
+        vec3 g4_eval_material() { return vec3(1.0); }\`;
+        export class WebGl2FallbackRenderer {}
+      `,
+    });
+    const badUserGlsl = makeTempRepo({
+      'dist/assets/index-abc.js': 'const fs = "#version 300 es\\nout vec4 c;";\n',
+      'dist/assets/webgl2-spoof.js': 'const fs = "#version 300 es\\nvoid main(){}";\n',
+      'dist/assets/webgl2-tainted.js': 'const h = "#version 300 es\\n FrameBlock g4_eval_material"; const r = THREE.REVISION;\n',
+    });
+    try {
+      const ok = lintDistBundles(dir);
+      assert.deepEqual(ok.violations, [], 'Gelatin built-in webgl2-*.js fallback chunk should not trigger dist-runtime-glsl');
+
+      const bad = lintDistBundles(badUserGlsl);
+      assert.equal(bad.violations.filter((v) => v.rule === 'dist-runtime-glsl').length, 2, 'user GLSL in index-*.js and spoofed webgl2-*.js must still fail');
+      assert.equal(bad.violations.filter((v) => v.rule === 'dist-three-revision').length, 1, 'THREE.REVISION inside webgl2-*.js must still fail');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(badUserGlsl, { recursive: true, force: true });
+    }
+  });
+
+  it('27. Wave M4-Feedback-1: measureDirBrotliBytes & Gate 5 report total, entry, and active-WebGPU Brotli footprints cleanly', () => {
+    const huge = (seed, n) => JSON.stringify(Array.from({ length: n }, (_, i) => `${seed}_${i}_${(i * 2654435761) >>> 0}`).join('|'));
+    const dir = makeTempRepo({
+      'dist/index.html': '<!doctype html><script type="module" src="/assets/index-a1.js"></script><link rel="modulepreload" href="/assets/core-b2.js">',
+      'dist/assets/index-a1.js': `import{a}from"./core-b2.js";export const boot=()=>Promise.all([import(\`./renderer-c3.js\`),import(\`./webgl2-d4.js\`),import(\`./ir-e5.js\`)]);console.log(a);`,
+      'dist/assets/core-b2.js': `export const a = ${huge('core', 40)};`,
+      'dist/assets/renderer-c3.js': `export const gpu = ${huge('gpu', 80)};`,
+      'dist/assets/webgl2-d4.js': `export const gl = ${huge('gl', 400)};`,
+      'dist/assets/ir-e5.js': `export const ir = ${huge('ir', 400)};`,
+    });
+    try {
+      const stats = measureDirBrotliBytes(path.join(dir, 'dist'));
+      assert.equal(stats.fileCount, 5);
+      assert.equal(stats.entryFileCount, 2, 'entry closure = index + core');
+      assert.equal(stats.activeWebGpuFileCount, 3, 'active WebGPU closure = index + core + renderer (excluding dormant webgl2 + ir)');
+      assert.ok(stats.entryBrotliBytes < stats.activeWebGpuBrotliBytes);
+      assert.ok(stats.activeWebGpuBrotliBytes < stats.brotliBytes);
+
+      // Reference Three.js single bundle larger than active WebGPU runtime, smaller than total dist/ with dormant chunks:
+      const refMid = Math.floor((stats.activeWebGpuBrotliBytes + stats.brotliBytes) / 2);
+      const g5 = evaluateGate5BundleMaintainability({
+        purityReport: { tsSuppressions: [], distStats: stats },
+        refDistBrotliBytes: refMid,
+      });
+      assert.equal(g5.pass, true, 'Gate 5 should judge multi-chunk WebGPU apps by active WebGPU runtime closure');
+      assert.ok(g5.activeWebGpuBundleRatio < 1.0);
+      assert.ok(g5.bundleSizeRatio > 1.0);
+      assert.equal(g5.candActiveWebGpuBrotliBytes, stats.activeWebGpuBrotliBytes);
+      assert.equal(g5.candEntryBrotliBytes, stats.entryBrotliBytes);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -389,8 +389,25 @@ function resolveFromImportMap(ts, expr, fileBindings) {
   return null;
 }
 
+const PROPAGATABLE_DUCK_TYPES = new Set([
+  'Vector2',
+  'Vector3',
+  'Vector4',
+  'Color',
+  'Quaternion',
+  'Matrix4',
+  'Euler',
+  'BufferGeometry',
+  'BufferAttribute',
+  'Float32BufferAttribute',
+  'DataTexture',
+  'Data3DTexture',
+  'InstancedMesh',
+]);
+
 /**
- * Builds the complete cross-file Three.js symbol table for a migration program.
+ * Builds the complete cross-file Three.js symbol table for a migration program,
+ * including fixed-point cross-module call-graph propagation for duck-typed vector/color/geometry parameters.
  */
 export function buildSymbolTable(programCtx) {
   const { ts, checker, sourceFiles, getRelativePath, getLineAndCol, isFromThreeDeclaration } = programCtx;
@@ -402,7 +419,9 @@ export function buildSymbolTable(programCtx) {
   const propertyAccesses = [];
   const tslCalls = [];
   const tier3Sites = [];
+  const duckTypedSites = [];
   const byFile = {};
+  let readsGeometryParameters = false;
 
   for (const sf of sourceFiles) {
     const relFile = getRelativePath(sf.fileName);
@@ -415,6 +434,8 @@ export function buildSymbolTable(programCtx) {
       propertyAccesses: [],
       tslCalls: [],
       tier3Sites: [],
+      duckTypedParams: [],
+      duckTypedSites: [],
       highestTier: 'none',
     };
     const fileBindings = {
@@ -740,6 +761,14 @@ export function buildSymbolTable(programCtx) {
         if (!isCallee) {
           const propName = node.name.text;
           const receiver = node.expression;
+          if (propName === 'parameters') {
+            const pRecvType = resolveThreeTypeFromType(ts, checker, isFromThreeDeclaration, checker.getTypeAtLocation(receiver));
+            if (pRecvType && /Geometry$/.test(pRecvType.threeType)) {
+              readsGeometryParameters = true;
+            } else if (ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'geometry') {
+              readsGeometryParameters = true;
+            }
+          }
           const isWrite =
             ts.isBinaryExpression(parent) &&
             parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -822,6 +851,132 @@ export function buildSymbolTable(programCtx) {
     byFile[relFile] = fileRecord;
   }
 
+  // Pass 3: Cross-module call-graph propagation for duck-typed vector/color/geometry parameters
+  // passed into helper modules that do not directly `import ... from 'three'`.
+  const sfByFileName = new Map(sourceFiles.map((sf) => [sf.fileName, sf]));
+  const relBySf = new Map(sourceFiles.map((sf) => [sf, getRelativePath(sf.fileName)]));
+  const seenDuckKey = new Set();
+
+  const resolveCalleeFn = (callExpr) => {
+    try {
+      let sym = checker.getSymbolAtLocation(callExpr.expression);
+      if (!sym) return null;
+      if (sym.flags & ts.SymbolFlags.Alias) {
+        try {
+          sym = checker.getAliasedSymbol(sym);
+        } catch {
+          // keep original symbol
+        }
+      }
+      const decls = sym.getDeclarations?.() ?? [];
+      for (const d of decls) {
+        const declSf = d.getSourceFile?.();
+        if (!declSf || !sfByFileName.has(declSf.fileName)) continue;
+        if (ts.isFunctionDeclaration(d) && d.parameters) {
+          return { fnNode: d, fnName: d.name?.text ?? '<fn>', calleeSf: declSf };
+        }
+        if (ts.isMethodDeclaration(d) && d.parameters) {
+          return { fnNode: d, fnName: d.name?.getText?.(declSf) ?? '<method>', calleeSf: declSf };
+        }
+        if (
+          ts.isVariableDeclaration(d) &&
+          d.initializer &&
+          (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))
+        ) {
+          return { fnNode: d.initializer, fnName: ts.isIdentifier(d.name) ? d.name.text : '<fn>', calleeSf: declSf };
+        }
+      }
+    } catch {
+      // ignore checker errors on partial ASTs
+    }
+    return null;
+  };
+
+  const resolvePropagatableArgType = (arg, sf, callerRel) => {
+    try {
+      const argType = checker.getTypeAtLocation(arg);
+      const hit = resolveThreeTypeFromType(ts, checker, isFromThreeDeclaration, argType);
+      if (hit && PROPAGATABLE_DUCK_TYPES.has(hit.threeType)) return hit.threeType;
+    } catch {
+      // ignore
+    }
+    if (ts.isIdentifier(arg)) {
+      const callerParams = byFile[callerRel]?.duckTypedParams;
+      if (callerParams?.length) {
+        const pos = arg.getStart(sf);
+        for (const dp of callerParams) {
+          if (dp.paramName === arg.text && pos >= dp.fnStart && pos <= dp.fnEnd) {
+            return dp.threeType;
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  for (let pass = 0; pass < 3; pass++) {
+    let addedAny = false;
+    for (const sf of sourceFiles) {
+      const callerRel = relBySf.get(sf);
+      const walkCalls = (node) => {
+        if (ts.isCallExpression(node) && node.arguments.length > 0) {
+          let argHits = null;
+          for (let i = 0; i < node.arguments.length; i++) {
+            const t = resolvePropagatableArgType(node.arguments[i], sf, callerRel);
+            if (t) {
+              if (!argHits) argHits = [];
+              argHits.push({ idx: i, threeType: t });
+            }
+          }
+          if (argHits) {
+            const callee = resolveCalleeFn(node);
+            if (callee && callee.fnNode.parameters) {
+              const calleeRel = relBySf.get(callee.calleeSf);
+              const calleeRec = byFile[calleeRel];
+              if (calleeRec) {
+                const fnStart = callee.fnNode.getStart(callee.calleeSf);
+                const fnEnd = callee.fnNode.getEnd();
+                const { line: callerLine, col: callerCol } = getLineAndCol(sf, node.getStart(sf));
+                const { line: calleeLine, col: calleeCol } = getLineAndCol(callee.calleeSf, fnStart);
+                for (const { idx, threeType } of argHits) {
+                  const param = callee.fnNode.parameters[idx];
+                  if (!param || !ts.isIdentifier(param.name) || param.type) continue;
+                  const paramName = param.name.text;
+                  const key = `${calleeRel}:${fnStart}:${paramName}`;
+                  if (seenDuckKey.has(key)) continue;
+                  seenDuckKey.add(key);
+                  const entry = {
+                    paramName,
+                    threeType,
+                    functionName: callee.fnName,
+                    paramIndex: idx,
+                    fnStart,
+                    fnEnd,
+                    callerFile: callerRel,
+                    calleeFile: calleeRel,
+                    callerLine,
+                    callerCol,
+                    calleeLine,
+                    calleeCol,
+                    calleeHasThreeImport: calleeRec.imports.length > 0,
+                  };
+                  calleeRec.duckTypedParams.push(entry);
+                  calleeRec.duckTypedSites.push(entry);
+                  duckTypedSites.push(entry);
+                  calleeRec.highestTier = maxTier(calleeRec.highestTier, 'tier1');
+                  addedAny = true;
+                }
+              }
+            }
+          }
+        }
+        ts.forEachChild(node, walkCalls);
+      };
+      walkCalls(sf);
+    }
+    if (!addedAny) break;
+  }
+
   const countsByTier = { tier1: 0, tier2: 0, tier3: 0 };
   for (const list of [constructors, classes, methodCalls, propertyAccesses, tslCalls]) {
     for (const item of list) {
@@ -830,7 +985,7 @@ export function buildSymbolTable(programCtx) {
   }
 
   const filesWithThree = Object.values(byFile).filter(
-    (f) => f.imports.length > 0 || f.constructors.length > 0 || f.methodCalls.length > 0 || f.classes.length > 0,
+    (f) => f.imports.length > 0 || f.constructors.length > 0 || f.methodCalls.length > 0 || f.classes.length > 0 || f.duckTypedParams.length > 0,
   ).length;
 
   return {
@@ -841,6 +996,8 @@ export function buildSymbolTable(programCtx) {
     propertyAccesses,
     tslCalls,
     tier3Sites,
+    duckTypedSites,
+    readsGeometryParameters,
     byFile,
     summary: {
       totalFiles: sourceFiles.length,
@@ -853,6 +1010,7 @@ export function buildSymbolTable(programCtx) {
       propertyAccessesCount: propertyAccesses.length,
       tslCallsCount: tslCalls.length,
       tier3Count: tier3Sites.length,
+      duckTypedParamsCount: duckTypedSites.length,
     },
   };
 }
