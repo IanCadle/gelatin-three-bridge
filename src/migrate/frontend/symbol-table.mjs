@@ -68,17 +68,13 @@ const TIER2_TYPES = new Set([
   'OutputPass',
   'SMAAPass',
   'BokehPass',
-  'OutlinePass',
   'ClearPass',
   'CopyShader',
   'FXAAShader',
   'WebGPURenderer',
   'PostProcessing',
-  'Data3DTexture',
-  'DataArrayTexture',
   'CompressedTexture',
   'CompressedArrayTexture',
-  'ExternalTexture',
   'StorageBufferAttribute',
   'StorageInstancedBufferAttribute',
   'StorageTexture',
@@ -156,6 +152,10 @@ const UNAMBIGUOUS_THREE_METHODS_FOR_ANY = new Map([
   ['traverseVisible', { receiverType: 'Object3D', tier: 'tier1' }],
   ['computeBoundingSphere', { receiverType: 'BufferGeometry', tier: 'tier1' }],
   ['computeVertexNormals', { receiverType: 'BufferGeometry', tier: 'tier1' }],
+  ['addGroup', { receiverType: 'BufferGeometry', tier: 'tier1' }],
+  ['clearGroups', { receiverType: 'BufferGeometry', tier: 'tier1' }],
+  ['enableAll', { receiverType: 'Layers', tier: 'tier1' }],
+  ['disableAll', { receiverType: 'Layers', tier: 'tier1' }],
 ]);
 
 const TIER_RANK = { none: 0, tier1: 1, tier2: 2, tier3: 3 };

@@ -88,6 +88,7 @@ const TEXTURE_PROP_MAP = new Map([
   ['roughnessMap', 'metallicRoughnessTexture'],
   ['metalnessMap', 'metallicRoughnessTexture'],
   ['aoMap', 'occlusionTexture'],
+  ['lightMap', 'lightmapTexture'],
   ['emissiveMap', 'emissiveTexture'],
   ['transmissionMap', 'transmissionTexture'],
   ['thicknessMap', 'thicknessTexture'],
@@ -295,6 +296,8 @@ function lowerR3fMaterialTag(ts, tag, attrs, sf, ctx, threeBindings, canvasHints
       push('iridescenceIor', attr.rawText);
     } else if (k === 'aoMapIntensity') {
       push('aoStrength', attr.rawText);
+    } else if (k === 'lightMapIntensity') {
+      push('lightmapIntensity', attr.rawText);
     } else if (TEXTURE_PROP_MAP.has(k)) {
       push(TEXTURE_PROP_MAP.get(k), attr.rawText);
     } else if (
@@ -553,19 +556,66 @@ function compileR3fSubtree(nodes, state) {
         continue;
       }
 
-      // 8. Drei `<Text />` -> procedural canvas billboard / panel texture
+      // 8. Drei `<Text />` -> Wave 6 native MSDF/Unicode `viewer.addText(...)`
       if (imp?.pkg === 'drei' && kind === 'Text') {
-        addImport(ctx, '@gelatin/engine', 'plane');
-        addImport(ctx, '@gelatin/engine', 'transformMesh');
-        addImport(ctx, '@gelatin/engine', 'mat4');
-        const id = nextId('text_label');
+        const id = attrs.get('name')?.stringValue ?? nextId('text_label');
         const textExpr = extractJsxTextContent(ts, children, sf);
-        const pos = lowerVec3Attr(ts, attrs.get('position'), sf) ?? '[0, 0, 0]';
+        const pos = lowerVec3Attr(ts, attrs.get('position'), sf) ?? parentPosExpr ?? '[0, 0, 0]';
         const color = attrs.has('color') ? lowerAttrColor(attrs.get('color'), ctx, threeBindings) : `'#ffffff'`;
         const fontSize = attrs.get('fontSize')?.rawText ?? '0.5';
-        state.sceneStmts.push(
-          `{ const _c = typeof document !== 'undefined' ? document.createElement('canvas') : null; if (_c) { _c.width = 512; _c.height = 128; const _ctx = _c.getContext('2d'); if (_ctx) { _ctx.fillStyle = ${color}; _ctx.font = 'bold 48px sans-serif'; _ctx.textAlign = 'center'; _ctx.textBaseline = 'middle'; _ctx.fillText(${textExpr}, 256, 64); } } scene.add('${id}', transformMesh(plane((${fontSize}) * 4, (${fontSize})), mat4.fromTRS(null, [Math.PI / 2, 0, 0])), { unlit: true, alphaMode: 'BLEND', doubleSided: true, color: ${color}, baseColorTexture: _c }, { pos: ${pos} }); }`,
-        );
+        const tOpts = [`pos: ${pos}`, `color: ${color}`, `fontSize: ${fontSize}`];
+        if (attrs.has('outlineWidth')) tOpts.push(`outlineWidth: ${attrs.get('outlineWidth').rawText}`);
+        if (attrs.has('outlineColor')) tOpts.push(`outlineColor: ${lowerAttrColor(attrs.get('outlineColor'), ctx, threeBindings)}`);
+        if (attrs.has('maxWidth')) tOpts.push(`maxWidth: ${attrs.get('maxWidth').rawText}`);
+        if (attrs.has('anchorX')) tOpts.push(`anchorX: ${attrs.get('anchorX').rawText}`);
+        if (attrs.has('anchorY')) tOpts.push(`anchorY: ${attrs.get('anchorY').rawText}`);
+        if (attrs.has('textAlign')) tOpts.push(`align: ${attrs.get('textAlign').rawText}`);
+        state.readyStmts.push(`viewer.addText(${JSON.stringify(id)}, ${textExpr}, { ${tOpts.join(', ')} });`);
+        state.stats.dreiLowered++;
+        continue;
+      }
+
+      // 8b. Drei `<Trail>` -> Wave 6 `@gelatin/engine/fx/trail#createRibbonTrail`
+      if (imp?.pkg === 'drei' && kind === 'Trail') {
+        addImport(ctx, '@gelatin/engine/fx/trail', 'createRibbonTrail');
+        const id = attrs.get('name')?.stringValue ?? nextId('trail');
+        const tOpts = [`id: ${JSON.stringify(id)}`];
+        if (attrs.has('width')) tOpts.push(`width: ${attrs.get('width').rawText}`);
+        if (attrs.has('length')) tOpts.push(`maxPoints: ${attrs.get('length').rawText}`);
+        if (attrs.has('decay')) tOpts.push(`decay: ${attrs.get('decay').rawText}`);
+        if (attrs.has('color')) tOpts.push(`color: ${lowerAttrColor(attrs.get('color'), ctx, threeBindings)}`);
+        state.readyStmts.push(`createRibbonTrail(viewer, { ${tOpts.join(', ')} });`);
+        if (children.length > 0) emitNodes(children, parentPosExpr, parentGroupVars);
+        state.stats.dreiLowered++;
+        continue;
+      }
+
+      // 8c. Drei `<TransformControls>` -> Wave 6 native `viewer.createTransformGizmo(...)`
+      if (imp?.pkg === 'drei' && kind === 'TransformControls') {
+        const gOpts = [];
+        if (attrs.has('mode')) gOpts.push(`mode: ${attrs.get('mode').rawText}`);
+        if (attrs.has('space')) gOpts.push(`space: ${attrs.get('space').rawText}`);
+        if (attrs.has('size')) gOpts.push(`size: ${attrs.get('size').rawText}`);
+        if (attrs.has('object')) gOpts.push(`target: ${attrs.get('object').rawText}`);
+        const prevCount = state.addedMeshIds?.length ?? 0;
+        if (children.length > 0) emitNodes(children, parentPosExpr, parentGroupVars);
+        const childId = state.addedMeshIds && state.addedMeshIds.length > prevCount ? state.addedMeshIds[prevCount] : null;
+        const attachCall = childId ? `.attach(${JSON.stringify(childId)})` : '';
+        state.readyStmts.push(`viewer.createTransformGizmo({ ${gOpts.join(', ')} })${attachCall};`);
+        state.stats.dreiLowered++;
+        continue;
+      }
+
+      // 8d. Drei / Postprocessing `<Select>` -> Wave 6 native JFA `viewer.setSelection(...)`
+      if ((imp?.pkg === 'drei' || imp?.pkg === 'postfx') && kind === 'Select') {
+        const prevCount = state.addedMeshIds?.length ?? 0;
+        if (children.length > 0) emitNodes(children, parentPosExpr, parentGroupVars);
+        const selectedIds = state.addedMeshIds ? state.addedMeshIds.slice(prevCount) : [];
+        const enabledAttr = attrs.get('enabled');
+        const enabledCond = enabledAttr && enabledAttr.rawText !== 'true' ? `if (${enabledAttr.rawText}) ` : '';
+        if (selectedIds.length > 0 || !enabledAttr || enabledAttr.rawText !== 'false') {
+          state.readyStmts.push(`${enabledCond}viewer.setSelection(${JSON.stringify(selectedIds)});`);
+        }
         state.stats.dreiLowered++;
         continue;
       }
@@ -821,6 +871,9 @@ function compileR3fSubtree(nodes, state) {
           fields.push(`pos: ${lowerVec3Attr(ts, attrs.get('position'), sf) ?? '[0, 2, 0]'}`);
           if (attrs.has('distance')) fields.push(`range: ${attrs.get('distance').rawText}`);
           if (tag === 'spotLight' && attrs.has('angle')) fields.push(`outerCone: ${attrs.get('angle').rawText}`);
+          if (attrs.has('map') || attrs.has('cookie')) fields.push(`cookie: ${(attrs.get('map') ?? attrs.get('cookie')).rawText}`);
+          if (attrs.has('ies')) fields.push(`ies: ${attrs.get('ies').rawText}`);
+          if (attrs.has('layers')) fields.push(`layerMask: ((1 << (${attrs.get('layers').rawText})) >>> 0)`);
           state.sceneStmts.push(`scene.addLight({ ${fields.join(', ')} });`);
         }
         state.stats.r3fLowered++;
@@ -831,6 +884,7 @@ function compileR3fSubtree(nodes, state) {
       if (tag === 'mesh' || tag === 'skinnedMesh') {
         let geomExpr = attrs.get('geometry')?.rawText ?? null;
         let matExpr = attrs.get('material')?.rawText ?? null;
+        let reflectorAttrs = null;
         const nestedDecals = [];
         for (const sub of children) {
           const subOpen = getJsxOpening(ts, sub);
@@ -842,6 +896,9 @@ function compileR3fSubtree(nodes, state) {
             geomExpr = lowerR3fGeometryTag(ts, subTag, subAttrs, sf, ctx);
           } else if (R3F_MAT_TAGS.has(subTag) || (subImp?.pkg === 'drei' && subImp.name === 'MeshReflectorMaterial')) {
             matExpr = lowerR3fMaterialTag(ts, subImp?.name ?? subTag, subAttrs, sf, ctx, threeBindings, state.canvasHints);
+            if (subImp?.pkg === 'drei' && subImp.name === 'MeshReflectorMaterial') {
+              reflectorAttrs = subAttrs;
+            }
           } else if (subImp?.pkg === 'drei' && subImp.name === 'Decal') {
             nestedDecals.push(sub);
           }
@@ -864,6 +921,8 @@ function compileR3fSubtree(nodes, state) {
         if (attrs.has('castShadow')) xform.push(`castShadow: ${attrs.get('castShadow').rawText}`);
         if (attrs.has('receiveShadow')) xform.push(`receiveShadow: ${attrs.get('receiveShadow').rawText}`);
         if (attrs.has('visible')) xform.push(`visible: ${attrs.get('visible').rawText}`);
+        if (attrs.has('renderOrder')) xform.push(`renderOrder: ${attrs.get('renderOrder').rawText}`);
+        if (attrs.has('layers')) xform.push(`layerMask: ((1 << (${attrs.get('layers').rawText})) >>> 0)`);
         if (tag === 'skinnedMesh') {
           const skel = attrs.get('skeleton')?.rawText;
           xform.push(skel ? `skinIndex: scene.addSkin(${skel})` : `skinIndex: 0`);
@@ -871,6 +930,15 @@ function compileR3fSubtree(nodes, state) {
         }
         const xformArg = xform.length > 0 ? `, { ${xform.join(', ')} }` : '';
         state.sceneStmts.push(`scene.add(${JSON.stringify(id)}, ${geomExpr}, ${matExpr}${xformArg});`);
+        if (state.addedMeshIds) state.addedMeshIds.push(id);
+        if (reflectorAttrs) {
+          const mOpts = [`objectId: ${JSON.stringify(id)}`];
+          if (pos) mOpts.push(`pos: ${pos}`);
+          if (reflectorAttrs.has('resolution')) mOpts.push(`textureWidth: ${reflectorAttrs.get('resolution').rawText}`, `textureHeight: ${reflectorAttrs.get('resolution').rawText}`);
+          if (reflectorAttrs.has('roughness')) mOpts.push(`roughness: ${reflectorAttrs.get('roughness').rawText}`);
+          if (reflectorAttrs.has('mirror')) mOpts.push(`reflectivity: ${reflectorAttrs.get('mirror').rawText}`);
+          state.readyStmts.push(`viewer.addPlanarMirror(${JSON.stringify(id)}, { ${mOpts.join(', ')} });`);
+        }
         if (attrs.has('ref')) {
           const refText = attrs.get('ref').rawText;
           state.sceneStmts.push(`if (${refText} && typeof ${refText} === 'object') ${refText}.current = { id: ${JSON.stringify(id)}, position: { x: 0, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 } };`);
@@ -999,6 +1067,7 @@ export function lowerR3fDrei(ctx) {
   const useLoaderNames = new Set();
   const useGltfNames = new Set();
   const useTextureNames = new Set();
+  const useVideoTextureNames = new Set();
 
   for (const [local, imported] of info.r3f.entries()) {
     if (imported === 'Canvas') canvasLocalNames.add(local);
@@ -1009,6 +1078,7 @@ export function lowerR3fDrei(ctx) {
   for (const [local, imported] of info.drei.entries()) {
     if (imported === 'useGLTF') useGltfNames.add(local);
     else if (imported === 'useTexture') useTextureNames.add(local);
+    else if (imported === 'useVideoTexture') useVideoTextureNames.add(local);
   }
 
   // Register R3F/Drei/Postprocessing/Rapier modules for import stripping in index.mjs
@@ -1102,6 +1172,7 @@ export function lowerR3fDrei(ctx) {
       readyStmts: [],
       tickStmts: [],
       trackedRefs: [],
+      addedMeshIds: [],
       htmlOverlays: [],
       decalDescs: [],
       areaLightDescs: [],
@@ -1148,6 +1219,9 @@ export function lowerR3fDrei(ctx) {
               rep = `await loadGLB(${args[0].getText(sourceFile)})`;
             } else if (cName && useTextureNames.has(cName) && args[0]) {
               rep = args[0].getText(sourceFile);
+            } else if (cName && useVideoTextureNames.has(cName) && args[0]) {
+              const vUrl = args[0].getText(sourceFile);
+              rep = `((_v) => { if (_v) { _v.src = ${vUrl}; _v.loop = true; _v.muted = true; _v.crossOrigin = 'anonymous'; } return { source: _v, dynamic: true, isVideoTexture: true, attach: (viewer) => viewer.createExternalTexture(_v, { autoUpdate: true }) }; })(typeof document !== 'undefined' ? document.createElement('video') : null)`;
             } else if (cName && useLoaderNames.has(cName) && args.length >= 2) {
               const loaderText = args[0].getText(sourceFile);
               const urlText = args[1].getText(sourceFile);
@@ -1237,6 +1311,7 @@ export function lowerR3fDrei(ctx) {
       readyStmts: [],
       tickStmts: [],
       trackedRefs: [],
+      addedMeshIds: [],
       htmlOverlays: [],
       decalDescs: [],
       areaLightDescs: [],
@@ -1414,6 +1489,15 @@ export function lowerR3fDrei(ctx) {
       if (useTextureNames.has(fnName) && args[0]) {
         const argText = args[0].getText(sourceFile);
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), argText, 'drei:useTexture->urlOrMap')) {
+          stats.hooksLowered++;
+          return;
+        }
+      }
+
+      if (useVideoTextureNames.has(fnName) && args[0]) {
+        const vUrl = args[0].getText(sourceFile);
+        const rep = `((_v) => { if (_v) { _v.src = ${vUrl}; _v.loop = true; _v.muted = true; _v.crossOrigin = 'anonymous'; } return { source: _v, dynamic: true, isVideoTexture: true, attach: (viewer) => viewer.createExternalTexture(_v, { autoUpdate: true }) }; })(typeof document !== 'undefined' ? document.createElement('video') : null)`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'drei:useVideoTexture->createExternalTexture')) {
           stats.hooksLowered++;
           return;
         }

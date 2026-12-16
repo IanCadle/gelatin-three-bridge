@@ -24,6 +24,7 @@ const THREE_TEXTURE_PROP_MAP = new Map([
   ['roughnessMap', 'metallicRoughnessTexture'],
   ['metalnessMap', 'metallicRoughnessTexture'],
   ['aoMap', 'occlusionTexture'],
+  ['lightMap', 'lightmapTexture'],
   ['emissiveMap', 'emissiveTexture'],
   ['transmissionMap', 'transmissionTexture'],
   ['thicknessMap', 'thicknessTexture'],
@@ -265,13 +266,13 @@ export function lowerGeometryExpression(node, ctx, bindings, opts = {}) {
     return wrapWithParametersIfNeeded(expr, [`radius: ${r}`, `detail: ${detail ?? '0'}`], preserveParams);
   }
   if (ctor === 'TubeGeometry') {
-    addImport(ctx, '@gelatin/engine', 'tubeSpline');
+    addImport(ctx, '@gelatin/engine/geom', 'tubeFromCurve');
     const curve = arg(0, '[]');
     const tubularSegs = arg(1, '64');
     const radius = arg(2, '0.1');
     const radialSegs = arg(3, '8');
     const closed = arg(4, 'false');
-    return `tubeSpline(typeof ${curve}?.getPoints === 'function' ? ${curve}.getPoints(${tubularSegs}) : ${curve}, ${radius}, { radialSegs: ${radialSegs}, closed: ${closed} })`;
+    return `tubeFromCurve(${curve}, { tubularSegments: ${tubularSegs}, radius: ${radius}, radialSegments: ${radialSegs}, closed: ${closed} })`;
   }
   if (ctor === 'LatheGeometry') {
     addImport(ctx, '@gelatin/engine', 'lathe');
@@ -361,6 +362,8 @@ export function lowerMaterialExpression(node, ctx, bindings, localTypes = null) 
         pushProp('normalStrength', valText);
       } else if (key === 'aoMapIntensity') {
         pushProp('aoStrength', valText);
+      } else if (key === 'lightMapIntensity') {
+        pushProp('lightmapIntensity', valText);
       } else if (key === 'wireframeLinewidth') {
         pushProp('wireframeWidth', valText);
       } else if (key === 'clippingPlanes') {
@@ -672,7 +675,11 @@ export function lowerGeomMat(ctx) {
   const dracoBoilerplateStmts = new Set();
   let fileReadsGeomParams = false;
   let fileHasViewer = false;
+  let defaultViewerVar = 'viewer';
   const candidateAttrNeedsUpdates = []; // { stmt, attrVar, field, attrExpr, geomExpr, meshRef, itemSize }
+  const standaloneRenderOrderStmts = []; // { stmt, objName, expr }
+  const standaloneLayerCallNodes = [];   // { node, objName, method, argExpr }
+  const standaloneLightCookieStmts = []; // { stmt, lightName, prop, rhsExpr }
 
   const findScopedBufGeom = (node, varName) => {
     let cur = enclosingScopeOf(node);
@@ -720,6 +727,7 @@ export function lowerGeomMat(ctx) {
             declPos: varStmt ? varStmt.getStart(sourceFile) : node.getStart(sourceFile),
             newNode: node.initializer,
             fields: new Map(),
+            groups: [],
             fieldArgNodes: [],
             removeStmts: [],
             lastBuilderStmt: null,
@@ -741,10 +749,16 @@ export function lowerGeomMat(ctx) {
             rotArgs: null, // [rxNode, ryNode, rzNode]
             rotAxisMap: { x: null, y: null, z: null },
             scaleExpr: null,
+            renderOrderExpr: null,
+            layerMaskExpr: null,
+            sceneAddPos: Infinity,
+            postAddRenderOrderStmts: [],
+            postAddLayerCalls: [],
             removeStmts: [],
           });
         } else if (ctor === 'WebGLRenderer' || ctor === 'WebGPURenderer') {
           fileHasViewer = true;
+          defaultViewerVar = vName;
         } else if (ctor === 'DirectionalLight' || ctor === 'HemisphereLight' || ctor === 'AmbientLight' || ctor === 'PointLight' || ctor === 'SpotLight' || ctor === 'RectAreaLight') {
           const isEnvLight = ctor === 'DirectionalLight' || ctor === 'HemisphereLight' || ctor === 'AmbientLight';
           lightVarNodes.set(vName, {
@@ -752,6 +766,10 @@ export function lowerGeomMat(ctx) {
             newNode: node.initializer,
             posExpr: null,
             isEnvLight,
+            cookieExpr: null,
+            cookieIntensityExpr: null,
+            iesExpr: null,
+            layerMaskExpr: null,
             shadowAutoUpdate: null,
             shadowNormalBias: null,
             shadowBounds: { left: null, right: null, bottom: null, top: null, near: null, far: null },
@@ -870,6 +888,15 @@ export function lowerGeomMat(ctx) {
             b.fieldArgNodes.push(args[0]);
             b.removeStmts.push(node);
             b.lastBuilderStmt = node;
+          } else if (method === 'addGroup' && args.length >= 2) {
+            const startE = args[0].getText(sourceFile);
+            const countE = args[1].getText(sourceFile);
+            const matIdxE = args[2] ? args[2].getText(sourceFile) : '0';
+            b.groups.push({ start: startE, count: countE, materialIndex: matIdxE });
+            b.fieldArgNodes.push(args[0], args[1]);
+            if (args[2]) b.fieldArgNodes.push(args[2]);
+            b.removeStmts.push(node);
+            b.lastBuilderStmt = node;
           } else if (method === 'computeVertexNormals' || method === 'computeBoundingSphere' || method === 'computeBoundingBox') {
             b.removeStmts.push(node);
             if (b.fields.size > 0) b.lastBuilderStmt = node;
@@ -924,6 +951,52 @@ export function lowerGeomMat(ctx) {
           }
         }
         if (matchedAny) info.removeStmts.push(node);
+      }
+
+      // Track `scene.add(meshVar)` source position so pre-add vs post-add `renderOrder` / `layers` split cleanly
+      if (method === 'add' && args.length === 1 && ts.isIdentifier(args[0]) && meshVarNodes.has(args[0].text)) {
+        const mInfo = meshVarNodes.get(args[0].text);
+        const addPos = node.getStart(sourceFile);
+        if (addPos < mInfo.sceneAddPos) mInfo.sceneAddPos = addPos;
+      }
+
+      // Mesh / Light / Object3D `.layers.{set,enable,disable,toggle,enableAll,disableAll}`
+      if (
+        ts.isPropertyAccessExpression(recv) &&
+        recv.name.text === 'layers' &&
+        (method === 'set' || method === 'enable' || method === 'disable' || method === 'toggle' || method === 'enableAll' || method === 'disableAll')
+      ) {
+        const ownerNode = recv.expression;
+        const ownerName = ts.isIdentifier(ownerNode) ? ownerNode.text : ownerNode.getText(sourceFile);
+        const chArg = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes, duckTypedParams) : '0';
+        const computeLayerMask = (prevExpr) => {
+          if (method === 'set') return `((1 << (${chArg})) >>> 0)`;
+          if (method === 'enable') return `(((${prevExpr ?? '1'}) | (1 << (${chArg}))) >>> 0)`;
+          if (method === 'disable') return `(((${prevExpr ?? '1'}) & ~(1 << (${chArg}))) >>> 0)`;
+          if (method === 'toggle') return `(((${prevExpr ?? '1'}) ^ (1 << (${chArg}))) >>> 0)`;
+          if (method === 'enableAll') return `0xffffffff`;
+          if (method === 'disableAll') return `0`;
+          return null;
+        };
+        if (ts.isIdentifier(ownerNode) && meshVarNodes.has(ownerName)) {
+          const mInfo = meshVarNodes.get(ownerName);
+          if (node.getStart(sourceFile) < mInfo.sceneAddPos) {
+            mInfo.layerMaskExpr = computeLayerMask(mInfo.layerMaskExpr);
+            mInfo.removeStmts.push(node);
+          } else {
+            mInfo.postAddLayerCalls.push({ stmt: node, ownerName, method, argExpr: chArg });
+          }
+        } else if (ts.isIdentifier(ownerNode) && lightVarNodes.has(ownerName)) {
+          const lInfo = lightVarNodes.get(ownerName);
+          lInfo.layerMaskExpr = computeLayerMask(lInfo.layerMaskExpr);
+          lInfo.removeStmts.push(node);
+        } else {
+          const ownerType = resolveExprThreeType(ownerNode, ts, checker, bindings, localTypes, duckTypedParams, sourceFile);
+          const isCam = ownerType === 'Camera' || ownerType === 'PerspectiveCamera' || ownerType === 'OrthographicCamera' || /^cam(?:era)?$/i.test(ownerName);
+          if (!isCam && ownerType !== 'Layers') {
+            standaloneLayerCallNodes.push({ stmt: node, ownerName, method, argExpr: chArg });
+          }
+        }
       }
 
       // Mesh transform (`mesh.position.set`, `mesh.rotation.set`, `mesh.scale.set`)
@@ -1021,6 +1094,48 @@ export function lowerGeomMat(ctx) {
         info.rotAxisMap[lhs.name.text] = rhs;
         info.removeStmts.push(node);
       }
+      // `mesh.renderOrder = N` (pre-add folded into `scene.add`; post-add or standalone -> `viewer.setRenderOrder(...)`)
+      if (lhs.name.text === 'renderOrder') {
+        const ownerNode = lhs.expression;
+        const ownerName = ts.isIdentifier(ownerNode) ? ownerNode.text : ownerNode.getText(sourceFile);
+        const rhsExpr = rhs.getText(sourceFile);
+        if (ts.isIdentifier(ownerNode) && meshVarNodes.has(ownerName)) {
+          const mInfo = meshVarNodes.get(ownerName);
+          if (node.getStart(sourceFile) < mInfo.sceneAddPos) {
+            mInfo.renderOrderExpr = rhsExpr;
+            mInfo.removeStmts.push(node);
+          } else {
+            mInfo.postAddRenderOrderStmts.push({ stmt: node, objName: ownerName, expr: rhsExpr });
+          }
+        } else {
+          standaloneRenderOrderStmts.push({ stmt: node, objName: ownerName, expr: rhsExpr });
+        }
+      }
+
+      // Light cookies & IES profiles (`spot.map = tex`, `light.cookie = tex`, `light.cookieIntensity = ...`, `light.ies = prof`)
+      if (
+        (lhs.name.text === 'map' || lhs.name.text === 'cookie' || lhs.name.text === 'cookieIntensity' || lhs.name.text === 'ies') &&
+        ts.isIdentifier(lhs.expression) &&
+        lightVarNodes.has(lhs.expression.text)
+      ) {
+        const lInfo = lightVarNodes.get(lhs.expression.text);
+        if (lhs.name.text === 'map' || lhs.name.text === 'cookie') {
+          lInfo.cookieExpr = rhs.getText(sourceFile);
+          lInfo.removeStmts.push(node);
+        } else if (lhs.name.text === 'cookieIntensity') {
+          lInfo.cookieIntensityExpr = rhs.getText(sourceFile);
+          lInfo.removeStmts.push(node);
+        } else if (lhs.name.text === 'ies') {
+          lInfo.iesExpr = rhs.getText(sourceFile);
+          lInfo.removeStmts.push(node);
+        }
+      } else if (lhs.name.text === 'map' && ts.isIdentifier(lhs.expression)) {
+        const lType = resolveExprThreeType(lhs.expression, ts, checker, bindings, localTypes, duckTypedParams, sourceFile);
+        if (lType === 'SpotLight' || lType === 'PointLight' || lType === 'DirectionalLight') {
+          standaloneLightCookieStmts.push({ stmt: node, lightName: lhs.expression.text, prop: 'cookie', rhsExpr: rhs.getText(sourceFile) });
+        }
+      }
+
       // Static sun shadow configuration on DirectionalLight:
       // `sun.castShadow = true`, `sun.shadow.autoUpdate = false`, `sun.shadow.normalBias = ...`,
       // `sun.shadow.camera.{left,right,top,bottom,near,far} = ...`
@@ -1110,7 +1225,7 @@ export function lowerGeomMat(ctx) {
   const removeStmtSet = new Set(dracoBoilerplateStmts);
 
   for (const b of allBufGeomBuilders) {
-    if (b.fields.size === 0) continue;
+    if (b.fields.size === 0 && b.groups.length === 0) continue;
 
     // 1. Check if any identifier used in `setAttribute`/`setIndex` is declared AFTER `b.declPos` in same scope (TDZ!)
     const declMap = scopeDeclPos.get(b.scope);
@@ -1195,6 +1310,28 @@ export function lowerGeomMat(ctx) {
     return false;
   };
 
+  const formatRawEntries = (b) => {
+    const entries = [...b.fields.entries()].map(([k, v]) => `${k}: ${v}`);
+    if (b.groups.length > 0) {
+      const gList = b.groups.map((g) => `{ start: ${g.start}, count: ${g.count}, materialIndex: ${g.materialIndex} }`).join(', ');
+      entries.push(`groups: [${gList}]`);
+    }
+    return entries.join(', ');
+  };
+
+  const renderOrderPatchMap = new Map();
+  for (const s of standaloneRenderOrderStmts) renderOrderPatchMap.set(s.stmt, s);
+  for (const m of meshVarNodes.values()) {
+    for (const s of m.postAddRenderOrderStmts) renderOrderPatchMap.set(s.stmt, s);
+  }
+  const layerCallPatchMap = new Map();
+  for (const s of standaloneLayerCallNodes) layerCallPatchMap.set(s.stmt, s);
+  for (const m of meshVarNodes.values()) {
+    for (const s of m.postAddLayerCalls) layerCallPatchMap.set(s.stmt, s);
+  }
+  const lightCookiePatchMap = new Map();
+  for (const s of standaloneLightCookieStmts) lightCookiePatchMap.set(s.stmt, s);
+
   const visit = (node) => {
     // 0a. TDZ-safe deferred BufferGeometry declaration (`const g = new BufferGeometry()` -> `let g = null;`)
     if (deferredBufGeomDecls.has(node)) {
@@ -1212,12 +1349,44 @@ export function lowerGeomMat(ctx) {
     if (deferredBufGeomAnchors.has(node)) {
       const { builder: b, hasInterveningRef } = deferredBufGeomAnchors.get(node);
       addImport(ctx, '@gelatin/engine', 'raw');
-      const entries = [...b.fields.entries()].map(([k, v]) => `${k}: ${v}`).join(', ');
+      const entries = formatRawEntries(b);
       const rep = hasInterveningRef
         ? `${b.varName} = raw({ ...${b.varName}, ${entries} });`
         : `${b.varName} = raw({ ${entries} });`;
       if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `BufferGeometry->rawAfterTdz:${b.varName}`)) {
         stats.bufferGeomsCollapsed++;
+        return;
+      }
+    }
+
+    if (renderOrderPatchMap.has(node)) {
+      const ro = renderOrderPatchMap.get(node);
+      const rep = `${defaultViewerVar}.setRenderOrder?.(${JSON.stringify(ro.objName)}, ${ro.expr});`;
+      if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'Object3D.renderOrder->setRenderOrder')) {
+        stats.meshesLowered++;
+        return;
+      }
+    }
+
+    if (layerCallPatchMap.has(node)) {
+      const lc = layerCallPatchMap.get(node);
+      let maskExpr = `((1 << (${lc.argExpr})) >>> 0)`;
+      if (lc.method === 'enable') maskExpr = `(((${lc.ownerName}.layerMask ?? 1) | (1 << (${lc.argExpr}))) >>> 0)`;
+      else if (lc.method === 'disable') maskExpr = `(((${lc.ownerName}.layerMask ?? 1) & ~(1 << (${lc.argExpr}))) >>> 0)`;
+      else if (lc.method === 'toggle') maskExpr = `(((${lc.ownerName}.layerMask ?? 1) ^ (1 << (${lc.argExpr}))) >>> 0)`;
+      else if (lc.method === 'enableAll') maskExpr = `0xffffffff`;
+      else if (lc.method === 'disableAll') maskExpr = `0`;
+      const rep = `${defaultViewerVar}.setLayerMask?.(${JSON.stringify(lc.ownerName)}, ${maskExpr});`;
+      if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `Object3D.layers.${lc.method}->setLayerMask`)) {
+        stats.meshesLowered++;
+        return;
+      }
+    }
+
+    if (lightCookiePatchMap.has(node)) {
+      const ck = lightCookiePatchMap.get(node);
+      if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `${ck.lightName}.cookie = ${ck.rhsExpr};`, 'SpotLight.map->cookie')) {
+        stats.lightsLowered++;
         return;
       }
     }
@@ -1326,6 +1495,8 @@ export function lowerGeomMat(ctx) {
             }
           }
           if (m.scaleExpr) xformParts.push(`scale: ${m.scaleExpr}`);
+          if (m.renderOrderExpr !== null && m.renderOrderExpr !== undefined) xformParts.push(`renderOrder: ${m.renderOrderExpr}`);
+          if (m.layerMaskExpr !== null && m.layerMaskExpr !== undefined) xformParts.push(`layerMask: ${m.layerMaskExpr}`);
           const xformArg = xformParts.length ? `, { ${xformParts.join(', ')} }` : '';
           const rep = `${sceneExpr}.add('${argName}', ${argName}.mesh, ${argName}.material${xformArg})`;
           if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `scene.add:${argName}`)) return;
@@ -1352,6 +1523,13 @@ export function lowerGeomMat(ctx) {
         if (method === 'computeVertexNormals') {
           addImport(ctx, '@gelatin/engine', 'computeNormals');
           if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `computeNormals(${gText})`, 'BufferGeometry.computeVertexNormals')) {
+            return;
+          }
+        }
+        if (method === 'addGroup' && args.length >= 2) {
+          const s = args[0].getText(sourceFile), c = args[1].getText(sourceFile), mi = args[2]?.getText(sourceFile) ?? '0';
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `(${gText}.groups ??= []).push({ start: ${s}, count: ${c}, materialIndex: ${mi} })`, 'BufferGeometry.addGroup->groups')) {
+            stats.geometriesLowered++;
             return;
           }
         }
@@ -1523,17 +1701,47 @@ export function lowerGeomMat(ctx) {
         }
       }
 
-      // `new THREE.CatmullRomCurve3(pts, closed?)` -> pure-JS Catmull-Rom 3D curve descriptor
+      // `new THREE.CatmullRomCurve3(pts, closed?, curveType?, tension?)` -> `@gelatin/engine/geom#catmullRomSpline`
       if (ctor === 'CatmullRomCurve3') {
+        addImport(ctx, '@gelatin/engine/geom', 'catmullRomSpline');
         const ptsExpr = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes, duckTypedParams) : '[]';
-        const closedExpr = args[1] ? args[1].getText(sourceFile) : 'false';
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), buildCatmullRomHelperExpr(ptsExpr, closedExpr), 'CatmullRomCurve3->curve')) {
+        const optParts = [];
+        if (args[1]) optParts.push(`closed: ${args[1].getText(sourceFile)}`);
+        if (args[2]) optParts.push(`type: ${args[2].getText(sourceFile)}`);
+        if (args[3]) optParts.push(`tension: ${args[3].getText(sourceFile)}`);
+        const rep = optParts.length > 0 ? `catmullRomSpline(${ptsExpr}, { ${optParts.join(', ')} })` : `catmullRomSpline(${ptsExpr})`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'CatmullRomCurve3->catmullRomSpline')) {
           stats.geometriesLowered++;
           return;
         }
       }
 
-      // BufferGeometry -> raw({ positions, normals, uvs, indices })
+      // `new THREE.CubicBezierCurve3(v0, v1, v2, v3)` -> `@gelatin/engine/geom#cubicBezierSpline`
+      if (ctor === 'CubicBezierCurve3') {
+        addImport(ctx, '@gelatin/engine/geom', 'cubicBezierSpline');
+        const p0 = args[0] ? lowerVec3Expression(args[0], ctx, bindings, localTypes, duckTypedParams) : '[0, 0, 0]';
+        const p1 = args[1] ? lowerVec3Expression(args[1], ctx, bindings, localTypes, duckTypedParams) : '[0, 0, 0]';
+        const p2 = args[2] ? lowerVec3Expression(args[2], ctx, bindings, localTypes, duckTypedParams) : '[0, 0, 0]';
+        const p3 = args[3] ? lowerVec3Expression(args[3], ctx, bindings, localTypes, duckTypedParams) : '[0, 0, 0]';
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `cubicBezierSpline(${p0}, ${p1}, ${p2}, ${p3})`, 'CubicBezierCurve3->cubicBezierSpline')) {
+          stats.geometriesLowered++;
+          return;
+        }
+      }
+
+      // `new NURBSCurve(degree, knots, controlPoints)` -> `@gelatin/engine/geom#nurbsSpline`
+      if (ctor === 'NURBSCurve') {
+        addImport(ctx, '@gelatin/engine/geom', 'nurbsSpline');
+        const deg = args[0] ? args[0].getText(sourceFile) : '3';
+        const knots = args[1] ? args[1].getText(sourceFile) : 'null';
+        const cps = args[2] ? lowerMathSubExpr(args[2], ctx, bindings, localTypes, duckTypedParams) : '[]';
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `nurbsSpline(${cps}, { degree: ${deg}, knots: ${knots} })`, 'NURBSCurve->nurbsSpline')) {
+          stats.geometriesLowered++;
+          return;
+        }
+      }
+
+      // BufferGeometry -> raw({ positions, normals, uvs, indices, groups })
       if (ctor === 'BufferGeometry') {
         let matched = null;
         for (const b of allBufGeomBuilders) {
@@ -1541,8 +1749,8 @@ export function lowerGeomMat(ctx) {
         }
         if (matched?.deferred) return;
         addImport(ctx, '@gelatin/engine', 'raw');
-        if (matched && matched.fields.size > 0) {
-          const entries = [...matched.fields.entries()].map(([k, v]) => `${k}: ${v}`).join(', ');
+        if (matched && (matched.fields.size > 0 || matched.groups.length > 0)) {
+          const entries = formatRawEntries(matched);
           if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `raw({ ${entries} })`, 'BufferGeometry->raw')) {
             stats.bufferGeomsCollapsed++;
             return;
@@ -1572,12 +1780,18 @@ export function lowerGeomMat(ctx) {
         }
       }
 
-      // Mesh(geom, mat) -> declarative scene entry `{ mesh, material }`
+      // Mesh(geom, mat | [mat0, mat1]) -> declarative scene entry `{ mesh, material }`
       if (ctor === 'Mesh') {
         const gNode = args[0];
         const mNode = args[1];
         const gText = gNode ? (lowerGeometryExpression(gNode, ctx, bindings, { preserveParameters: preserveParams }) ?? gNode.getText(sourceFile)) : 'null';
-        const mText = mNode ? (lowerMaterialExpression(mNode, ctx, bindings, localTypes) ?? mNode.getText(sourceFile)) : '{}';
+        let mText = '{}';
+        if (mNode && ts.isArrayLiteralExpression(mNode)) {
+          const loweredElems = mNode.elements.map((el) => lowerMaterialExpression(el, ctx, bindings, localTypes) ?? el.getText(sourceFile));
+          mText = `[${loweredElems.join(', ')}]`;
+        } else if (mNode) {
+          mText = lowerMaterialExpression(mNode, ctx, bindings, localTypes) ?? mNode.getText(sourceFile);
+        }
         const rep = `{ mesh: ${gText}, material: ${mText} }`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'Mesh->entry')) {
           stats.meshesLowered++;
@@ -1613,6 +1827,10 @@ export function lowerGeomMat(ctx) {
           }
           if (sbParts.length > 0) fields.push(`shadowBounds: { ${sbParts.join(', ')} }`);
         }
+        if (lightInfo?.cookieExpr) fields.push(`cookie: ${lightInfo.cookieExpr}`);
+        if (lightInfo?.cookieIntensityExpr) fields.push(`cookieIntensity: ${lightInfo.cookieIntensityExpr}`);
+        if (lightInfo?.iesExpr) fields.push(`ies: ${lightInfo.iesExpr}`);
+        if (lightInfo?.layerMaskExpr) fields.push(`layerMask: ${lightInfo.layerMaskExpr}`);
         const rep = `{ ${fields.join(', ')} }`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'DirectionalLight->env')) {
           stats.lightsLowered++;
@@ -1640,8 +1858,9 @@ export function lowerGeomMat(ctx) {
       if (ctor === 'PointLight' || ctor === 'SpotLight' || ctor === 'RectAreaLight') {
         const color = args[0] ? lowerColorExpression(args[0], ctx, bindings, localTypes, duckTypedParams) : `'#ffffff'`;
         const intensity = args[1]?.getText(sourceFile) ?? '1';
-        let posExpr = '[0, 2, 0]';
-        for (const l of lightVarNodes.values()) if (l.newNode === node && l.posExpr) posExpr = l.posExpr;
+        let lightInfo = null;
+        for (const l of lightVarNodes.values()) if (l.newNode === node) lightInfo = l;
+        const posExpr = lightInfo?.posExpr ?? '[0, 2, 0]';
         const fields = [
           `type: '${ctor === 'PointLight' ? 'point' : ctor === 'SpotLight' ? 'spot' : 'rect'}'`,
           `color: ${color}`,
@@ -1658,6 +1877,10 @@ export function lowerGeomMat(ctx) {
           if (args[2]) fields.push(`width: ${args[2].getText(sourceFile)}`);
           if (args[3]) fields.push(`height: ${args[3].getText(sourceFile)}`);
         }
+        if (lightInfo?.cookieExpr) fields.push(`cookie: ${lightInfo.cookieExpr}`);
+        if (lightInfo?.cookieIntensityExpr) fields.push(`cookieIntensity: ${lightInfo.cookieIntensityExpr}`);
+        if (lightInfo?.iesExpr) fields.push(`ies: ${lightInfo.iesExpr}`);
+        if (lightInfo?.layerMaskExpr) fields.push(`layerMask: ${lightInfo.layerMaskExpr}`);
         const rep = `{ ${fields.join(', ')} }`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `${ctor}->LightDesc`)) {
           stats.lightsLowered++;

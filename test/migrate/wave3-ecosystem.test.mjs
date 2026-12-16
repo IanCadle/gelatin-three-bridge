@@ -495,7 +495,7 @@ export function buildComposer(renderer, scene, camera) {
     assert.equal(compMatch.customPasses.length, 0);
     assert.ok(compMatch.collapsedStages.some((s) => s.option?.includes('setXeGTAO')));
     assert.ok(compMatch.collapsedStages.some((s) => s.option?.includes('setDoF')));
-    assert.ok(compMatch.collapsedStages.some((s) => s.option?.includes('setStyle')));
+    assert.ok(compMatch.collapsedStages.some((s) => s.option?.includes('setSelection')));
   });
 
   it('10. drop-in WebGLRenderer forwards setDrsScale/getDrsScale, timestampQueries, and syncs RectAreaLight into g4Scene.areaLights', () => {

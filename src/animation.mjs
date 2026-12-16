@@ -59,6 +59,23 @@ export class AnimationClip {
   }
   clone() { return new AnimationClip(this.name, this.duration, this.tracks.map((t) => t.clone())); }
   static findByName(clips, name) { return (clips ?? []).find((c) => c.name === name) ?? null; }
+  static fromRetargeted(retargeted) {
+    if (!retargeted) return new AnimationClip('', 0, []);
+    if (retargeted instanceof AnimationClip) return retargeted;
+    const tracks = (retargeted.tracks ?? []).map((tr) => {
+      if (tr instanceof KeyframeTrack) return tr;
+      const prop = tr.property ?? String(tr.name ?? '').split('.').pop();
+      const name = tr.name ?? (tr.bone ? `${tr.bone}.${prop}` : prop);
+      if (prop === 'quaternion' || prop === 'rotation') {
+        return new QuaternionKeyframeTrack(name.replace(/\.rotation$/, '.quaternion'), tr.times, tr.values);
+      }
+      if (prop === 'position' || prop === 'scale' || prop === 'translation') {
+        return new VectorKeyframeTrack(name.replace(/\.translation$/, '.position'), tr.times, tr.values);
+      }
+      return new NumberKeyframeTrack(name, tr.times, tr.values);
+    });
+    return new AnimationClip(retargeted.name ?? 'retargeted', retargeted.duration ?? -1, tracks);
+  }
 }
 
 export class AnimationAction {
@@ -91,11 +108,41 @@ export class AnimationAction {
   crossFadeTo(other) { other.play(); this.stop(); return this; }
 }
 
+function findBoneOrNode(root, name) {
+  if (!root || !name) return null;
+  if (root.name === name) return root;
+  if (root.skeleton?.bones) {
+    for (const b of root.skeleton.bones) {
+      if (b && b.name === name) return b;
+    }
+  }
+  const byName = root.getObjectByName?.(name);
+  if (byName) return byName;
+  if (Array.isArray(root.children)) {
+    const stack = [...root.children];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.name === name) return cur;
+      if (cur.skeleton?.bones) {
+        for (const b of cur.skeleton.bones) if (b && b.name === name) return b;
+      }
+      if (Array.isArray(cur.children)) stack.push(...cur.children);
+    }
+  }
+  return null;
+}
+
 function resolveBinding(root, trackName) {
+  const boneMatch = /^(?:.*\.)?bones\[([^\]]+)\]\.([^.]+)$/.exec(trackName);
+  if (boneMatch) {
+    const target = findBoneOrNode(root, boneMatch[1]);
+    return { target, prop: boneMatch[2] };
+  }
   const parts = trackName.split('.');
   const prop = parts.pop();
   const nodeName = parts.join('.');
-  const target = !nodeName || root.name === nodeName ? root : root.getObjectByName?.(nodeName) ?? root;
+  const target = !nodeName || root.name === nodeName ? root : (findBoneOrNode(root, nodeName) ?? root);
   return { target, prop };
 }
 

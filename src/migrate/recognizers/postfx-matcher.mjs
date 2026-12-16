@@ -31,7 +31,7 @@ const STANDARD_COMPOSER_PASS_MAP = new Map([
   ['AutoExposureEffect', { stage: 'autoExposure', option: 'viewer.renderer.setAutoExposure(...)' }],
   ['AutoExposurePass', { stage: 'autoExposure', option: 'viewer.renderer.setAutoExposure(...)' }],
   ['OutlineEffect', { stage: 'style', option: 'viewer.renderer.setStyle(...)' }],
-  ['OutlinePass', { stage: 'style', option: 'viewer.renderer.setStyle(...)' }],
+  ['OutlinePass', { stage: 'selection', option: 'viewer.setSelection(...)' }],
   ['SMAAPass', { stage: 'aa', option: 'taa: true' }],
 ]);
 

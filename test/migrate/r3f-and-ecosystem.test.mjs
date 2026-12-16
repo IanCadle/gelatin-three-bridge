@@ -322,7 +322,7 @@ export function Labels() {
     assert.ok(out.includes('viewer.project([0, 1, 0])'), out);
     assert.ok(out.includes('<span>Hotspot</span>'), out);
     assert.ok(out.includes('"Gelatin Studio"'), out);
-    assert.ok(out.includes('baseColorTexture: _c'), out);
+    assert.ok(out.includes('viewer.addText('), out);
     assert.equal(res.purityReport.pass, true);
   });
 
@@ -623,7 +623,7 @@ export function setupFx(renderer, scene, camera) {
     assert.equal(res.purityReport.pass, true);
   });
 
-  it('17. lowers CanvasTexture + needsUpdate to native descriptor + @gelatin/engine/compute#uploadTexture', async () => {
+  it('17. lowers CanvasTexture + needsUpdate to Wave 6 zero-copy viewer.createExternalTexture / viewer.updateTexture', async () => {
     const res = await migrateThreeRepo({
       repoName: 'canvas-tex',
       files: {
@@ -640,15 +640,15 @@ export function makeDynamicLabel(canvas) {
 
     const out = res.files[0].text;
     await assertValidSyntax('src/tex.js', out);
-    assert.ok(out.includes(`from '@gelatin/engine/compute'`), out);
-    assert.ok(out.includes('uploadTexture('), out);
+    assert.ok(out.includes('viewer.createExternalTexture(canvas'), out);
+    assert.ok(out.includes('viewer.updateTexture(tex'), out);
     assert.ok(out.includes('source: canvas'), out);
-    assert.ok(out.includes('syncToViewer:'), out);
     assert.ok(out.includes('baseColorTexture: tex'), out);
+    assert.ok(!out.includes('getImageData'), out);
     assert.equal(res.purityReport.pass, true);
   });
 
-  it('18. lowers VideoTexture + needsUpdate to dynamic native source + viewer.setTexture / uploadTexture hook', async () => {
+  it('18. lowers VideoTexture + needsUpdate to Wave 6 zero-copy viewer.createExternalTexture / viewer.updateTexture', async () => {
     const res = await migrateThreeRepo({
       repoName: 'video-tex',
       files: {
@@ -667,8 +667,8 @@ export function makeScreen(video) {
     await assertValidSyntax('src/vid.js', out);
     assert.ok(out.includes('source: video'), out);
     assert.ok(out.includes('video.readyState >= 2'), out);
-    assert.ok(out.includes('viewer.setTexture('), out);
-    assert.ok(out.includes('uploadTexture('), out);
+    assert.ok(out.includes('viewer.createExternalTexture(video'), out);
+    assert.ok(out.includes('viewer.updateTexture('), out);
     assert.equal(res.purityReport.pass, true);
   });
 
@@ -814,7 +814,7 @@ export function setupHud(el) {
     assert.equal(res.purityReport.pass, true);
   });
 
-  it('24. lowers troika-three-text to procedural canvas text plane (and flags advanced SDF options in IR)', async () => {
+  it('24. lowers troika-three-text (including SDF outlines) natively to Wave 6 viewer.addText with 0 Tier-3 work items', async () => {
     const simpleRes = await migrateThreeRepo({
       repoName: 'troika-simple',
       files: {
@@ -838,6 +838,7 @@ export function makeSign(scene) {
     await assertValidSyntax('src/sign.js', simpleOut);
     assert.ok(simpleOut.includes(`'Koenji Station'`), simpleOut);
     assert.ok(simpleOut.includes('pos: [0, 3, 0]'), simpleOut);
+    assert.ok(simpleOut.includes('viewer.addText('), simpleOut);
     assert.ok(!simpleOut.includes('troika-three-text'), simpleOut);
     assert.equal(simpleRes.purityReport.pass, true);
 
@@ -855,7 +856,12 @@ export function makeSdfSign() {
 `,
       },
     }, { dryRun: true });
-    assert.ok(sdfRes.ir.workItems.some((w) => w.id.startsWith('MIG-SDF-TEXT-')), JSON.stringify(sdfRes.ir.workItems));
+    const sdfOut = sdfRes.files[0].text;
+    await assertValidSyntax('src/sdfSign.js', sdfOut);
+    assert.ok(sdfOut.includes('viewer.addText('), sdfOut);
+    assert.ok(sdfOut.includes('outlineWidth: 0.02'), sdfOut);
+    assert.equal(sdfRes.ir.workItems.length, 0, JSON.stringify(sdfRes.ir.workItems));
+    assert.equal(sdfRes.purityReport.pass, true);
   });
 
   it('25. lowers cannon-es World/Body/Box/Sphere/Plane/Vec3 to @gelatin/engine/sim#createPhysicsWorld passing Gate 0', async () => {
@@ -979,7 +985,7 @@ export function setupSun(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
 
     // Verify all required agent playbook sections & pitfalls
     assert.ok(llms.includes('--mode drop-in') && llms.includes('--mode migrate'));
-    assert.ok(llms.includes('95–99%') || llms.includes('95-99%'));
+    assert.ok(llms.includes('95–99%') || llms.includes('95-99%') || llms.includes('99%+'));
     assert.ok(llms.includes('TODO_GELATIN_MIGRATE'));
     assert.ok(llms.includes('gelatin-migrate.ir.json'));
     assert.ok(llms.includes('gelatin-solve-plan.json'));

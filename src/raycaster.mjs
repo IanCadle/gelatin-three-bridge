@@ -87,8 +87,22 @@ export class Raycaster {
     const v2 = new Vector3(p[c * 3], p[c * 3 + 1], p[c * 3 + 2]);
     const normal = new Vector3().subVectors(v1, v0).cross(new Vector3().subVectors(v2, v0)).normalize();
 
+    // Resolve multi-material BufferGeometry group for this triangle if present
+    let materialIndex = 0;
+    const groups = geom.groups;
+    if (Array.isArray(groups) && groups.length > 0) {
+      const triStart = tid * 3;
+      for (let gi = 0; gi < groups.length; gi++) {
+        const g = groups[gi];
+        if (triStart >= g.start && triStart < g.start + g.count) {
+          materialIndex = g.materialIndex ?? 0;
+          break;
+        }
+      }
+    }
+
     // Match Three.js material.side culling (FrontSide rejects backfaces where dot(normal, rayDir) >= 0)
-    const mat = Array.isArray(object.material) ? object.material[0] : object.material;
+    const mat = Array.isArray(object.material) ? (object.material[materialIndex] ?? object.material[0]) : object.material;
     const side = mat?.side ?? FrontSide;
     const dotND = normal.dot(_localRay.direction);
     if (side === FrontSide && dotND >= 0) return;
@@ -106,7 +120,7 @@ export class Raycaster {
     const hit = {
       distance: dist,
       point: worldPt,
-      face: { a, b, c, normal, materialIndex: 0 },
+      face: { a, b, c, normal, materialIndex },
       faceIndex: tid,
       object,
       ...(uv ? { uv } : {}),
@@ -118,7 +132,7 @@ export class Raycaster {
 
   _intersect(obj, hits, recursive) {
     if (!obj || !obj.visible) return;
-    if (obj.layers.test(this.layers) && obj.isMesh && obj.geometry) {
+    if ((!obj.layers || obj.layers.test(this.layers)) && obj.isMesh && obj.geometry) {
       obj.updateWorldMatrix(true, false);
       if (obj.isInstancedMesh) {
         const instMat = new Matrix4(), worldInst = new Matrix4();

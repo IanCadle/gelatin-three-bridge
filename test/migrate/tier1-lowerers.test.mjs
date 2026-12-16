@@ -365,8 +365,9 @@ describe('Wave M3-A — Tier-1 Geometry, Materials, Lights, HDRI, GLTF & Raycast
       }
     `;
     const { output } = await runTier1OnSource('src/curved.mjs', src);
-    assert.match(output, /import \{ extrude2D, lathe, tubeSpline \} from '@gelatin\/engine';/);
-    assert.match(output, /tubeSpline\(/);
+    assert.match(output, /import \{ extrude2D, lathe \} from '@gelatin\/engine';/);
+    assert.match(output, /import \{ tubeFromCurve \} from '@gelatin\/engine\/geom';/);
+    assert.match(output, /tubeFromCurve\(/);
     assert.match(output, /lathe\(profile, 24\)/);
     assert.match(output, /extrude2D\(/);
   });
@@ -1109,7 +1110,7 @@ describe('Wave M3-A — Order-Independence, Comment Preservation & Full Micro-Re
     assert.match(output, /sphere\(1, 4, 2\)/);
     assert.match(output, /sphere\(1, 6, 4\)/);
     assert.match(output, /extrude2D\(/);
-    assert.match(output, /getPoints\(divisions = 32\)/);
+    assert.match(output, /catmullRomSpline\(pts\)/);
     assert.match(output, /createImageBitmap/);
 
     // Live runtime math check against real @gelatin/engine: PlaneGeometry normal MUST be [0, 0, +1]!

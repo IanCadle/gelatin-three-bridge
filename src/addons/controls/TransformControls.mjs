@@ -29,6 +29,12 @@ export class TransformControls extends Object3D {
     this._gizmo = this._createGizmo();
     this.add(this._gizmo);
 
+    this._g4Gizmo = null;
+    this._g4GizmoPending = null;
+    this._g4Viewer = null;
+    this._g4Renderer = null;
+    this._disposed = false;
+
     this._pointerStart = new Vector2();
     this._startPos = new Vector3();
     this._startRot = new Euler();
@@ -65,6 +71,115 @@ export class TransformControls extends Object3D {
     return this;
   }
 
+  /** Delegate gizmo rendering & raycast/drag interaction natively to Gelatin Wave 6 `viewer.createTransformGizmo`. */
+  bindViewer(g4, renderer = null) {
+    return this._bindGelatinRenderer(renderer, g4);
+  }
+
+  _bindGelatinRenderer(renderer, g4) {
+    if (!g4 || typeof g4.createTransformGizmo !== 'function') return null;
+    this._g4Renderer = renderer ?? this._g4Renderer;
+    if (this._g4Viewer === g4 && (this._g4Gizmo || this._g4GizmoPending)) {
+      this._syncNativeState();
+      return this._g4Gizmo ?? this._g4GizmoPending;
+    }
+    this._g4Gizmo?.dispose?.();
+    this._g4Gizmo = null;
+    this._g4GizmoPending = null;
+    this._g4Viewer = g4;
+    const res = g4.createTransformGizmo({
+      mode: this.mode,
+      space: this.space,
+      size: this.size,
+      enabled: this.enabled,
+      showX: this.showX,
+      showY: this.showY,
+      showZ: this.showZ,
+      translationSnap: this.translationSnap,
+      rotationSnap: this.rotationSnap,
+      scaleSnap: this.scaleSnap,
+      snap: {
+        translate: this.translationSnap,
+        rotate: this.rotationSnap,
+        scale: this.scaleSnap,
+      },
+      onDragStart: () => {
+        this.dragging = true;
+        this.dispatchEvent({ type: 'dragging-changed', value: true });
+        this.dispatchEvent({ type: 'mouseDown', mode: this.mode });
+      },
+      onChange: (delta) => {
+        this._applyNativeDelta(delta);
+      },
+      onDragEnd: () => {
+        this.dragging = false;
+        this.dispatchEvent({ type: 'dragging-changed', value: false });
+        this.dispatchEvent({ type: 'mouseUp', mode: this.mode });
+      },
+    });
+    if (res && typeof res.then === 'function') {
+      this._g4GizmoPending = res;
+      res.then((resolved) => {
+        if (this._g4GizmoPending === res) this._g4GizmoPending = null;
+        if (this._disposed || this._g4Viewer !== g4) {
+          resolved?.dispose?.();
+          return;
+        }
+        this._g4Gizmo = resolved ?? null;
+        this._syncNativeState();
+      }, () => { if (this._g4GizmoPending === res) this._g4GizmoPending = null; });
+    } else {
+      this._g4Gizmo = res;
+      this._syncNativeAttach();
+    }
+    return this._g4Gizmo ?? res;
+  }
+
+  _syncNativeState() {
+    const g = this._g4Gizmo;
+    if (!g) return;
+    g.setMode?.(this.mode);
+    g.setSpace?.(this.space);
+    g.setSize?.(this.size);
+    if (typeof g.setEnabled === 'function') g.setEnabled(this.enabled);
+    if (typeof g.setSnap === 'function') {
+      g.setSnap({ translate: this.translationSnap, rotate: this.rotationSnap, scale: this.scaleSnap });
+    }
+    this._syncNativeAttach();
+  }
+
+  _syncNativeAttach() {
+    const g = this._g4Gizmo;
+    if (!g) return;
+    if (this.object) {
+      const id = this._g4Renderer?._getObjectGelatinId?.(this.object) ?? (this.object.name || `three_obj_${this.object.id}`);
+      g.attach?.(id, {
+        position: [this.object.position.x, this.object.position.y, this.object.position.z],
+        quaternion: [this.object.quaternion.x, this.object.quaternion.y, this.object.quaternion.z, this.object.quaternion.w],
+        scale: [this.object.scale.x, this.object.scale.y, this.object.scale.z],
+      });
+    } else {
+      g.detach?.();
+    }
+  }
+
+  _applyNativeDelta(delta) {
+    if (!this.object || !delta) return;
+    if (delta.matrix && delta.matrix.length >= 16) {
+      this._worldMat.fromArray(delta.matrix);
+      this._worldMat.decompose(this.object.position, this.object.quaternion, this.object.scale);
+    } else {
+      const pos = delta.pos ?? delta.position;
+      const quat = delta.quat ?? delta.quaternion;
+      if (pos) this.object.position.set(pos[0], pos[1], pos[2]);
+      if (quat) this.object.quaternion.set(quat[0], quat[1], quat[2], quat[3]);
+      if (delta.scale) this.object.scale.set(delta.scale[0], delta.scale[1], delta.scale[2]);
+    }
+    this.object._markLocalDirty?.();
+    this.dispatchEvent({ type: 'change' });
+    this.dispatchEvent({ type: 'objectChange' });
+  }
+
   connect(element) {
     this.disconnect();
     this.domElement = element ?? null;
@@ -87,6 +202,7 @@ export class TransformControls extends Object3D {
     this.object = object;
     this.visible = Boolean(object);
     if (object) this.position.copy(object.position);
+    this._syncNativeAttach();
     return this;
   }
 
@@ -94,6 +210,7 @@ export class TransformControls extends Object3D {
     this.object = undefined;
     this.axis = null;
     this.visible = false;
+    this._g4Gizmo?.detach?.();
     return this;
   }
 
@@ -109,17 +226,18 @@ export class TransformControls extends Object3D {
   }
 
   getMode() { return this.mode; }
-  setMode(mode) { this.mode = mode; this.dispatchEvent({ type: 'mode-changed', value: mode }); return this; }
-  setSpace(space) { this.space = space; this.dispatchEvent({ type: 'space-changed', value: space }); return this; }
+  setMode(mode) { this.mode = mode; this._g4Gizmo?.setMode?.(mode); this.dispatchEvent({ type: 'mode-changed', value: mode }); return this; }
+  setSpace(space) { this.space = space; this._g4Gizmo?.setSpace?.(space); this.dispatchEvent({ type: 'space-changed', value: space }); return this; }
   setSize(size) {
     this.size = size;
     this._gizmo.scale.setScalar(size);
+    this._g4Gizmo?.setSize?.(size);
     this.dispatchEvent({ type: 'size-changed', value: size });
     return this;
   }
-  setTranslationSnap(v) { this.translationSnap = v; return this; }
-  setRotationSnap(v) { this.rotationSnap = v; return this; }
-  setScaleSnap(v) { this.scaleSnap = v; return this; }
+  setTranslationSnap(v) { this.translationSnap = v; this._g4Gizmo?.setSnap?.({ translate: v, rotate: this.rotationSnap, scale: this.scaleSnap }); return this; }
+  setRotationSnap(v) { this.rotationSnap = v; this._g4Gizmo?.setSnap?.({ translate: this.translationSnap, rotate: v, scale: this.scaleSnap }); return this; }
+  setScaleSnap(v) { this.scaleSnap = v; this._g4Gizmo?.setSnap?.({ translate: this.translationSnap, rotate: this.rotationSnap, scale: v }); return this; }
   setColors() { return this; }
 
   updateMatrixWorld(force) {
@@ -186,6 +304,12 @@ export class TransformControls extends Object3D {
 
   dispose() {
     this.disconnect();
+    this._disposed = true;
+    this._g4Gizmo?.dispose?.();
+    this._g4Gizmo = null;
+    this._g4GizmoPending = null;
+    this._g4Viewer = null;
+    this._g4Renderer = null;
     this._gizmo.geometry.dispose();
     this._gizmo.material.dispose();
   }

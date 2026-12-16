@@ -84,6 +84,7 @@ export class Texture extends EventDispatcher {
     this.version = 0;
     this.viewDimension = '2d';
     this.isRenderTargetTexture = false;
+    this.dynamic = false;
   }
   get image() { return this.source.data; }
   set image(v) { this.source.data = v; }
@@ -101,6 +102,7 @@ export class Texture extends EventDispatcher {
     this.matrixAutoUpdate = src.matrixAutoUpdate; this.matrix.copy(src.matrix);
     this.generateMipmaps = src.generateMipmaps; this.premultiplyAlpha = src.premultiplyAlpha;
     this.flipY = src.flipY; this.colorSpace = src.colorSpace; this.viewDimension = src.viewDimension;
+    this.dynamic = Boolean(src.dynamic);
     return this;
   }
   dispose() {
@@ -187,7 +189,21 @@ export class CanvasTexture extends Texture {
   constructor(canvas, mapping, wrapS, wrapT, magFilter, minFilter, format, type, anisotropy) {
     super(canvas, mapping, wrapS, wrapT, magFilter, minFilter, format, type, anisotropy);
     this.isCanvasTexture = true;
+    this.dynamic = true;
     this.needsUpdate = true;
+  }
+  get width() { return this.image?.width ?? 0; }
+  get height() { return this.image?.height ?? 0; }
+  toGelatinExternalDesc() {
+    return {
+      source: this.image,
+      dynamic: true,
+      isCanvasTexture: true,
+      width: this.width,
+      height: this.height,
+      flipY: Boolean(this.flipY),
+      autoUpdate: false,
+    };
   }
 }
 
@@ -242,9 +258,36 @@ export class VideoTexture extends Texture {
   constructor(video, mapping, wrapS, wrapT, magFilter = LinearFilter, minFilter = LinearFilter, format, type, anisotropy) {
     super(video, mapping, wrapS, wrapT, magFilter, minFilter, format, type, anisotropy);
     this.isVideoTexture = true;
+    this.dynamic = true;
     this.generateMipmaps = false;
+    this.needsUpdate = true;
   }
-  update() { this.needsUpdate = true; }
+  get width() {
+    const v = this.image;
+    return v?.videoWidth ?? v?.displayWidth ?? v?.codedWidth ?? v?.width ?? 0;
+  }
+  get height() {
+    const v = this.image;
+    return v?.videoHeight ?? v?.displayHeight ?? v?.codedHeight ?? v?.height ?? 0;
+  }
+  update() {
+    const v = this.image;
+    if (!v || v.readyState === undefined || v.readyState >= (v.HAVE_CURRENT_DATA ?? 2)) {
+      this.needsUpdate = true;
+    }
+  }
+  toGelatinExternalDesc() {
+    return {
+      source: this.image,
+      dynamic: true,
+      isVideoTexture: true,
+      dimension: 'external',
+      width: this.width,
+      height: this.height,
+      flipY: Boolean(this.flipY),
+      autoUpdate: true,
+    };
+  }
 }
 
 export class FramebufferTexture extends Texture {

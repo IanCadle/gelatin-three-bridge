@@ -12,7 +12,7 @@ import { loadGlslBridge } from './glsl-bridge-loader.mjs';
 import { NeutralToneMapPass } from './neutral-tonemap-pass.mjs';
 import { AlphaCompositePass } from './alpha-composite-pass.mjs';
 import { toGelatinMesh } from './geometry.mjs';
-import { isFastPathMaterial, resolveOnBeforeCompile, toGelatinMaterial } from './materials.mjs';
+import { isFastPathMaterial, resolveOnBeforeCompile, toGelatinMaterial, toGelatinTexture } from './materials.mjs';
 import { Box3, Color, Frustum, Matrix4, Quaternion, Sphere, Vector2, Vector3, Vector4, srgbToLinear } from './math.mjs';
 import { Raycaster, warmupRaycasterBvh } from './raycaster.mjs';
 import { Camera, PerspectiveCamera, WORLD_SLAB, loadXformWasm } from './scene-graph.mjs';
@@ -411,6 +411,7 @@ function extractCameraPose(camera) {
     fovY: camera.isOrthographicCamera ? (45 * Math.PI) / 180 : ((camera.fov ?? 50) / (camera.zoom || 1)) * (Math.PI / 180),
     view: camera.matrixWorldInverse.elements,
     projReversedZ: _tmpProjRz,
+    layerMask: (camera.layers?.mask ?? 1) >>> 0,
   };
 }
 
@@ -579,7 +580,10 @@ export class WebGLRenderer {
     this._g4HdriRef = null;
     this._g4ToneApplied = null;
     this._g4GpuResources = new WeakMap();
-    this._nativePostFx = { bloomStrength: 0, bloomThreshold: 1.0, ssao: false, ssr: false, taa: false, outputToneMapped: false, unrealBloomPass: null };
+    this._g4DynamicTextures = new WeakMap();
+    this._nativePostFx = { bloomStrength: 0, bloomThreshold: 1.0, ssao: false, ssr: false, taa: false, outputToneMapped: false, unrealBloomPass: null, selection: null };
+    this._lastSelectionKey = '';
+    this._lastCamLayerMask = -1;
     this._activePreHookBound = false;
     this._activePreHookKind = 'none';
     this._lastPostBloomStr = -1;
@@ -1287,6 +1291,82 @@ export class WebGLRenderer {
     if (p.ssr && !g4._settings?.ssr) g4.setSSR?.(true);
     if (p.taa && !g4._settings?.taa) g4.setTAA?.(true);
     if (p.smaa && g4._settings?.msaa > 1) g4._rebuildForMsaa?.(1);
+    const sel = p.selection;
+    const selKey = sel && Array.isArray(sel.ids) && sel.ids.length > 0 ? JSON.stringify(sel) : '';
+    if (selKey !== this._lastSelectionKey) {
+      this._lastSelectionKey = selKey;
+      if (selKey) {
+        g4.setSelection?.(sel.ids, {
+          color: sel.color,
+          occludedColor: sel.occludedColor,
+          width: sel.width,
+          strength: sel.strength,
+          glow: sel.glow,
+          opacity: sel.opacity,
+          pulsePeriod: sel.pulsePeriod,
+        });
+      } else {
+        g4.setSelection?.([]);
+      }
+    }
+  }
+
+  _getObjectGelatinId(obj) {
+    return obj ? `three_obj_${obj.id}` : '';
+  }
+
+  _syncDynamicTexture(tex, g4, objId, slotName) {
+    if (!tex || !(tex.isVideoTexture || tex.isCanvasTexture || tex.dynamic)) return;
+    let state = this._g4DynamicTextures.get(tex);
+    if (!state) {
+      let handle = null;
+      let pending = null;
+      if (typeof g4?.createExternalTexture === 'function') {
+        const res = g4.createExternalTexture(tex.image, {
+          id: `${objId}_${slotName}`,
+          autoUpdate: Boolean(tex.isVideoTexture),
+          flipY: Boolean(tex.flipY),
+          isVideoTexture: Boolean(tex.isVideoTexture),
+          isCanvasTexture: Boolean(tex.isCanvasTexture),
+          width: tex.width,
+          height: tex.height,
+        });
+        if (res && typeof res.then === 'function') {
+          pending = res;
+        } else {
+          handle = res;
+        }
+      }
+      state = { handle, pending, lastVer: tex.version, source: tex.image, registered: Boolean(handle || pending) };
+      this._g4DynamicTextures.set(tex, state);
+      if (pending) {
+        pending.then((resolved) => {
+          if (state.pending === pending) state.pending = null;
+          if (this._disposed) { resolved?.dispose?.(); return; }
+          state.handle = resolved ?? null;
+        }, () => { if (state.pending === pending) state.pending = null; });
+      }
+      return;
+    }
+    const verChanged = tex.version !== state.lastVer || tex.image !== state.source;
+    const liveVideoTick = Boolean(tex.isVideoTexture && tex.image && tex.image.readyState >= 2);
+    if (verChanged || liveVideoTick) {
+      state.lastVer = tex.version;
+      state.source = tex.image;
+      const h = state.handle;
+      if (h && typeof h.update === 'function') {
+        // Real Gelatin ExternalTextureHandle.update(device?) takes an optional GPUDevice (never tex.image!),
+        // while test mocks take (nextSrc). Detect via Gelatin's `getExternalTexture` method.
+        if (typeof h.getExternalTexture === 'function') {
+          h.update();
+          g4?.updateTexture?.(objId, slotName);
+        } else {
+          h.update(tex.image);
+        }
+      } else if (typeof g4?.updateTexture === 'function') {
+        g4.updateTexture(h ?? tex.image, slotName);
+      }
+    }
   }
 
   setAnimationLoop(callback) {
@@ -1342,16 +1422,19 @@ export class WebGLRenderer {
     const newFastQueue = this._syncNewFast ?? (this._syncNewFast = []); newFastQueue.length = 0;
     const dirtyMatQueue = this._syncDirtyMat ?? (this._syncDirtyMat = []); dirtyMatQueue.length = 0;
     let fastTopologyChanged = false;
+    const isDynTex = (t) => Boolean(t && (t.isVideoTexture || t.isCanvasTexture || t.dynamic));
+    const staticTexVer = (t) => (isDynTex(t) ? 0 : (t?.version ?? 0));
     const matVerKey = (m) => {
       if (!m) return 0;
       return ((m.version | 0) * 16777619)
-        ^ ((m.map?.version ?? 0) * 31)
-        ^ ((m.normalMap?.version ?? 0) * 131)
-        ^ ((m.roughnessMap?.version ?? 0) * 521)
-        ^ ((m.metalnessMap?.version ?? 0) * 1031)
-        ^ ((m.aoMap?.version ?? 0) * 2053)
-        ^ ((m.emissiveMap?.version ?? 0) * 4099)
-        ^ ((m.alphaMap?.version ?? 0) * 8209)
+        ^ (staticTexVer(m.map) * 31)
+        ^ (staticTexVer(m.normalMap) * 131)
+        ^ (staticTexVer(m.roughnessMap) * 521)
+        ^ (staticTexVer(m.metalnessMap) * 1031)
+        ^ (staticTexVer(m.aoMap) * 2053)
+        ^ (staticTexVer(m.lightMap) * 3079)
+        ^ (staticTexVer(m.emissiveMap) * 4099)
+        ^ (staticTexVer(m.alphaMap) * 8209)
         ^ (m.depthTest === false ? 1 << 17 : 0)
         ^ (m.depthWrite === false ? 1 << 18 : 0)
         ^ (m.colorWrite === false ? 1 << 19 : 0)
@@ -1362,6 +1445,49 @@ export class WebGLRenderer {
         ^ (((m.stencilRef | 0) & 0xff) << 2)
         ^ ((m.clippingPlanes?.length ?? 0) << 10);
     };
+    const matListVerKey = (mList, singleMat) => {
+      if (!mList) return matVerKey(singleMat);
+      let h = mList.length;
+      for (let i = 0; i < mList.length; i++) h ^= Math.imul(matVerKey(mList[i]), 31 + i * 17);
+      return h;
+    };
+    const syncMatDynamicTextures = (m, objId) => {
+      if (!m || !g4?.initialized) return;
+      if (isDynTex(m.map)) this._syncDynamicTexture(m.map, g4, objId, 'baseColorTexture');
+      if (isDynTex(m.normalMap)) this._syncDynamicTexture(m.normalMap, g4, objId, 'normalTexture');
+      if (isDynTex(m.roughnessMap)) this._syncDynamicTexture(m.roughnessMap, g4, objId, 'metallicRoughnessTexture');
+      if (isDynTex(m.emissiveMap)) this._syncDynamicTexture(m.emissiveMap, g4, objId, 'emissiveTexture');
+      if (isDynTex(m.aoMap)) this._syncDynamicTexture(m.aoMap, g4, objId, 'occlusionTexture');
+      if (isDynTex(m.lightMap)) this._syncDynamicTexture(m.lightMap, g4, objId, 'lightmapTexture');
+    };
+    const extractLightExtras = (l) => {
+      const extras = { layerMask: (l.layers?.mask ?? 1) >>> 0 };
+      const cookieTex = l.map ?? l.cookie ?? null;
+      if (cookieTex) {
+        extras.cookie = cookieTex.isTexture ? (toGelatinTexture(cookieTex) ?? cookieTex) : cookieTex;
+        if (l.cookieIntensity !== undefined && l.cookieIntensity !== 1) extras.cookieIntensity = l.cookieIntensity;
+        if (l.cookieSize != null) extras.cookieSize = l.cookieSize;
+        if (l.cookieMatrix != null) extras.cookieMatrix = l.cookieMatrix;
+      }
+      if (l.ies != null) {
+        extras.ies = l.ies;
+        if (l.iesIntensityScale !== undefined && l.iesIntensityScale !== 1) extras.iesIntensityScale = l.iesIntensityScale;
+      }
+      return extras;
+    };
+    const lightExtrasHash = (l) => {
+      const lm = (l.layers?.mask ?? 1) >>> 0;
+      const ck = l.map ?? l.cookie;
+      const ckTag = ck ? `c${ck.id ?? 1}:${ck.version ?? 0}:${l.cookieIntensity ?? 1}` : '';
+      const iesTag = l.ies ? `i${l.ies.id ?? 1}:${l.iesIntensityScale ?? 1}` : '';
+      return (lm !== 1 ? `m${lm}` : '') + ckTag + iesTag;
+    };
+    const camLayerMask = (camera?.layers?.mask ?? 1) >>> 0;
+    if (g4?.initialized && camLayerMask !== this._lastCamLayerMask) {
+      this._lastCamLayerMask = camLayerMask;
+      g4.setCameraLayerMask?.(camLayerMask);
+    }
+    const nativeLayerFiltering = typeof g4?.setCameraLayerMask === 'function';
     const geomVerKey = (g) => {
       const a = g?.attributes;
       if (!a) return 0;
@@ -1400,10 +1526,19 @@ export class WebGLRenderer {
       if (obj.isLOD && obj.autoUpdate && camera) {
         obj.update(camera);
       }
+      if (obj.isTransformControls) {
+        const bound = obj._bindGelatinRenderer?.(this, g4);
+        if (bound && obj._gizmo) obj._gizmo.visible = false;
+        return;
+      }
+      if (obj.isReflector) {
+        obj._syncToGelatin?.(this, g4, camera);
+      }
       if (obj.isDirectionalLight) {
         const p = obj.getWorldPosition(_tmpV3a);
         const t = obj.target?.getWorldPosition?.(_tmpV3b) ?? _tmpV3b.set(0, 0, 0);
         const dir = p.sub(t).normalize();
+        const lExtras = extractLightExtras(obj);
         if (!sunDir || obj.intensity > sunIntensity) {
           if (sunDir && sunIntensity > 0) {
             rimDir = sunDir;
@@ -1415,14 +1550,18 @@ export class WebGLRenderer {
           sunIntensity = obj.intensity;
           sunCastShadow = Boolean(obj.castShadow);
           if (obj.castShadow) sunLightObj = obj;
+          if (lExtras.cookie || lExtras.ies || lExtras.layerMask !== 1) {
+            lights.push({ type: 'directional', dir: [-dir.x, -dir.y, -dir.z], color: sunColor, intensity: sunIntensity, castShadow: sunCastShadow, ...lExtras });
+            lightsHash += `sd${dir.x.toFixed(3)},${dir.y.toFixed(3)},${dir.z.toFixed(3)},${obj.intensity.toFixed(2)},${lightExtrasHash(obj)};`;
+          }
         } else {
           if (!rimDir) {
             rimDir = [dir.x, dir.y, dir.z];
             rimColor = [obj.color.r * obj.intensity, obj.color.g * obj.intensity, obj.color.b * obj.intensity];
           }
           if (!sunLightObj && obj.castShadow) sunLightObj = obj;
-          lights.push({ type: 'directional', dir: [-dir.x, -dir.y, -dir.z], color: [obj.color.r, obj.color.g, obj.color.b], intensity: obj.intensity });
-          lightsHash += `d${dir.x.toFixed(3)},${dir.y.toFixed(3)},${dir.z.toFixed(3)},${obj.intensity.toFixed(2)};`;
+          lights.push({ type: 'directional', dir: [-dir.x, -dir.y, -dir.z], color: [obj.color.r, obj.color.g, obj.color.b], intensity: obj.intensity, ...lExtras });
+          lightsHash += `d${dir.x.toFixed(3)},${dir.y.toFixed(3)},${dir.z.toFixed(3)},${obj.intensity.toFixed(2)},${lightExtrasHash(obj)};`;
         }
         return;
       }
@@ -1430,8 +1569,8 @@ export class WebGLRenderer {
         const p = obj.getWorldPosition(_tmpV3a);
         const px = p.x, py = p.y, pz = p.z;
         const rn = obj.distance || 50;
-        lights.push({ type: 'point', pos: [px, py, pz], color: [obj.color.r, obj.color.g, obj.color.b], intensity: obj.intensity, range: rn, castShadow: obj.castShadow });
-        lightsHash += `p${px.toFixed(3)},${py.toFixed(3)},${pz.toFixed(3)},${obj.intensity.toFixed(2)};`;
+        lights.push({ type: 'point', pos: [px, py, pz], color: [obj.color.r, obj.color.g, obj.color.b], intensity: obj.intensity, range: rn, castShadow: obj.castShadow, ...extractLightExtras(obj) });
+        lightsHash += `p${px.toFixed(3)},${py.toFixed(3)},${pz.toFixed(3)},${obj.intensity.toFixed(2)},${lightExtrasHash(obj)};`;
         return;
       }
       if (obj.isSpotLight) {
@@ -1440,8 +1579,8 @@ export class WebGLRenderer {
         const t = obj.target?.getWorldPosition?.(_tmpV3b) ?? _tmpV3b.set(0, 0, 0);
         const d = t.sub(p).normalize();
         const outer = obj.angle ?? Math.PI / 3;
-        lights.push({ type: 'spot', pos: [px, py, pz], dir: [d.x, d.y, d.z], color: [obj.color.r, obj.color.g, obj.color.b], intensity: obj.intensity, range: obj.distance || 50, outerCone: outer, innerCone: outer * (1 - (obj.penumbra ?? 0)), castShadow: obj.castShadow });
-        lightsHash += `s${px.toFixed(3)},${py.toFixed(3)},${pz.toFixed(3)},${d.x.toFixed(3)},${d.y.toFixed(3)},${obj.intensity.toFixed(2)};`;
+        lights.push({ type: 'spot', pos: [px, py, pz], dir: [d.x, d.y, d.z], color: [obj.color.r, obj.color.g, obj.color.b], intensity: obj.intensity, range: obj.distance || 50, outerCone: outer, innerCone: outer * (1 - (obj.penumbra ?? 0)), castShadow: obj.castShadow, ...extractLightExtras(obj) });
+        lightsHash += `s${px.toFixed(3)},${py.toFixed(3)},${pz.toFixed(3)},${d.x.toFixed(3)},${d.y.toFixed(3)},${obj.intensity.toFixed(2)},${lightExtrasHash(obj)};`;
         return;
       }
       if (obj.isRectAreaLight) {
@@ -1456,8 +1595,9 @@ export class WebGLRenderer {
           intensity: obj.intensity ?? 1,
           width: w,
           height: h,
+          layerMask: (obj.layers?.mask ?? 1) >>> 0,
         });
-        areaLightsHash += `a${px.toFixed(3)},${py.toFixed(3)},${pz.toFixed(3)},${w.toFixed(2)},${h.toFixed(2)},${(obj.intensity ?? 1).toFixed(2)};`;
+        areaLightsHash += `a${px.toFixed(3)},${py.toFixed(3)},${pz.toFixed(3)},${w.toFixed(2)},${h.toFixed(2)},${(obj.intensity ?? 1).toFixed(2)},${(obj.layers?.mask ?? 1) >>> 0};`;
         return;
       }
       if (obj.isAmbientLight) {
@@ -1477,7 +1617,7 @@ export class WebGLRenderer {
         return;
       }
       if (!obj.isMesh && !obj.isLine && !obj.isPoints && !obj.isSprite && !obj.isLine2 && !obj.isLineSegments2) return;
-      if (camera?.layers && obj.layers && !camera.layers.test(obj.layers)) return;
+      if (!nativeLayerFiltering && camera?.layers && obj.layers && !camera.layers.test(obj.layers)) return;
       const geom = obj.isSprite
         ? (this._spriteQuadGeom ?? (this._spriteQuadGeom = {
           id: -9001,
@@ -1491,8 +1631,10 @@ export class WebGLRenderer {
         : obj.geometry;
       if (!geom?.attributes?.position && !(geom?.attributes?.instanceStart && geom?.attributes?.instanceEnd)) return;
 
+      const isMultiMat = !scene.overrideMaterial && Array.isArray(obj.material) && obj.material.length > 0 && Array.isArray(geom.groups) && geom.groups.length > 0;
+      const matList = isMultiMat ? obj.material : null;
       const mat = scene.overrideMaterial ?? (Array.isArray(obj.material) ? obj.material[0] : obj.material);
-      if (mat && mat.visible === false) return;
+      if (mat && mat.visible === false && !isMultiMat) return;
       obj.onBeforeRender?.(this, scene, camera, geom, mat, null);
 
       const topology = obj.isSprite
@@ -1506,7 +1648,7 @@ export class WebGLRenderer {
               : (obj.isLine || obj.isLine2)
                 ? 'line-strip'
                 : 'triangle-list';
-      const fast = isFastPathMaterial(mat) && !(obj.isSkinnedMesh && obj.skeleton);
+      const fast = (isMultiMat ? matList.every((m) => isFastPathMaterial(m)) : isFastPathMaterial(mat)) && !(obj.isSkinnedMesh && obj.skeleton);
       const isInst = Boolean(obj.isInstancedMesh);
       const count = isInst ? obj.count : 1;
 
@@ -1575,7 +1717,7 @@ export class WebGLRenderer {
             obj.getMatrixAt(k, _tmpM4a);
             _tmpM4b.multiplyMatrices(obj.matrixWorld, _tmpM4a);
             newFastQueue.push({
-              id: iid, obj, geom, mat, topology,
+              id: iid, obj, geom, mat, matList, topology,
               matrix: Float32Array.from(_tmpM4b.elements),
               instColor: colAttr ? [colAttr.array[k * 3], colAttr.array[k * 3 + 1], colAttr.array[k * 3 + 2]] : null,
               instIdx: k,
@@ -1594,13 +1736,35 @@ export class WebGLRenderer {
         const slotDirty = WORLD_SLAB.isDirty(obj._g4Slot);
         if (!rec) {
           newFastQueue.push({
-            id, obj, geom, mat, topology,
+            id, obj, geom, mat, matList, topology,
             matrix: Float32Array.from(obj.matrixWorld.elements),
             instColor: null, instIdx: -1,
           });
+          if (matList) {
+            for (let mi = 0; mi < matList.length; mi++) syncMatDynamicTextures(matList[mi], id);
+          } else {
+            syncMatDynamicTextures(mat, id);
+          }
           WORLD_SLAB.clearDirty(obj._g4Slot);
           fastTopologyChanged = true;
         } else {
+          const curRo = obj.renderOrder ?? 0;
+          if (rec.renderOrder !== curRo) {
+            rec.renderOrder = curRo;
+            if (rec.g4Entry) rec.g4Entry.renderOrder = curRo;
+            g4?.setRenderOrder?.(id, curRo);
+          }
+          const curLm = (obj.layers?.mask ?? 1) >>> 0;
+          if (rec.layerMask !== curLm) {
+            rec.layerMask = curLm;
+            if (rec.g4Entry) rec.g4Entry.layerMask = curLm;
+            g4?.setLayerMask?.(id, curLm);
+          }
+          if (matList) {
+            for (let mi = 0; mi < matList.length; mi++) syncMatDynamicTextures(matList[mi], id);
+          } else {
+            syncMatDynamicTextures(mat, id);
+          }
           if (slotDirty || rec.worldVer !== obj._worldVersion) {
             rec.worldVer = obj._worldVersion;
             WORLD_SLAB.clearDirty(obj._g4Slot);
@@ -1661,10 +1825,10 @@ export class WebGLRenderer {
               for (let cIdx = 0; cIdx < attrsToClear.length; cIdx++) attrsToClear[cIdx].clearUpdateRanges?.();
             }
           }
-          const mv = matVerKey(mat);
-          if (mat && rec.matVer !== mv) {
+          const mv = matListVerKey(matList, mat);
+          if ((mat || matList) && rec.matVer !== mv) {
             rec.matVer = mv;
-            dirtyMatQueue.push({ id, mat });
+            dirtyMatQueue.push({ id, mat, matList });
           }
         }
       }
@@ -1747,17 +1911,12 @@ export class WebGLRenderer {
 
     if (newFastQueue.length > 0) {
       const meshCache = new Map();
-      for (let i = 0; i < newFastQueue.length; i++) {
-        const it = newFastQueue[i];
-        const mKey = `${it.geom.id}:${it.topology}`;
-        let mesh = meshCache.get(mKey);
-        if (mesh === undefined) { mesh = toGelatinMesh(it.geom, it.topology); meshCache.set(mKey, mesh); }
-        if (!mesh) continue;
-        const matKey = it.mat?.id ?? -1;
-        const mv = matVerKey(it.mat);
+      const getOrBuildGMat = (m) => {
+        const matKey = m?.id ?? -1;
+        const mv = matVerKey(m);
         let cachedMat = this._g4MatCache.get(matKey);
         if (!cachedMat || cachedMat.ver !== mv) {
-          const gmNew = makeGMat(it.mat);
+          const gmNew = makeGMat(m);
           if (cachedMat?.gm) {
             Object.assign(cachedMat.gm, gmNew);
             cachedMat.ver = mv;
@@ -1766,18 +1925,44 @@ export class WebGLRenderer {
             this._g4MatCache.set(matKey, cachedMat);
           }
         }
-        const baseGm = cachedMat.gm;
+        return cachedMat.gm;
+      };
+      for (let i = 0; i < newFastQueue.length; i++) {
+        const it = newFastQueue[i];
+        const mKey = `${it.geom.id}:${it.topology}`;
+        let mesh = meshCache.get(mKey);
+        if (mesh === undefined) { mesh = toGelatinMesh(it.geom, it.topology); meshCache.set(mKey, mesh); }
+        if (!mesh) continue;
+        const mv = matListVerKey(it.matList, it.mat);
+        const baseGm = getOrBuildGMat(it.mat);
         const gm = it.instColor
           ? { ...baseGm, id: `${it.id}_ic`, color: it.instColor }
           : (it.obj.isSprite && it.obj.center
             ? { ...baseGm, id: `${it.id}_sp`, spriteCenter: [it.obj.center.x, it.obj.center.y] }
             : baseGm);
-        g4Scene.add(it.id, mesh, gm, { matrix: it.matrix, castShadow: it.obj.castShadow, receiveShadow: it.obj.receiveShadow });
+        const g4Entry = g4Scene.add(it.id, mesh, gm, { matrix: it.matrix, castShadow: it.obj.castShadow, receiveShadow: it.obj.receiveShadow });
+        const ro = it.obj.renderOrder ?? 0;
+        const lm = (it.obj.layers?.mask ?? 1) >>> 0;
+        if (g4Entry) {
+          g4Entry.renderOrder = ro;
+          g4Entry.layerMask = lm;
+          if (it.matList && it.matList.length > 0) {
+            const gmList = it.matList.map((m) => getOrBuildGMat(m));
+            const matIndices = gmList.map((gItem) => g4Scene.addMaterial(gItem));
+            g4Entry.material = gmList;
+            g4Entry.materials = gmList;
+            g4Entry.materialIndices = matIndices;
+          }
+        }
+        if (ro !== 0) g4?.setRenderOrder?.(it.id, ro);
+        if (lm !== 1) g4?.setLayerMask?.(it.id, lm);
         const ga = it.geom?.attributes ?? {};
         this._g4Objects.set(it.id, {
-          obj: it.obj, g4Id: it.id, worldVer: it.obj._worldVersion,
+          obj: it.obj, g4Id: it.id, g4Entry, worldVer: it.obj._worldVersion,
           matVer: mv, instVer: it.obj.instanceMatrix?.version ?? 0, geomId: it.geom.id,
           geomVer: geomVerKey(it.geom),
+          renderOrder: ro,
+          layerMask: lm,
           attrVers: {
             position: ga.position?.version ?? -1,
             normal: ga.normal?.version ?? -1,
@@ -1793,11 +1978,21 @@ export class WebGLRenderer {
     if (dirtyMatQueue.length > 0 && g4?.initialized) {
       for (let i = 0; i < dirtyMatQueue.length; i++) {
         const dm = dirtyMatQueue[i];
-        const gm = makeGMat(dm.mat);
-        const mk = dm.mat?.id ?? -1;
-        const prev = this._g4MatCache.get(mk);
-        if (prev?.gm) { Object.assign(prev.gm, gm); prev.ver = matVerKey(dm.mat); }
-        g4.updateMaterial?.(dm.id, gm);
+        if (dm.matList) {
+          const gmList = dm.matList.map((m) => {
+            const gm = makeGMat(m);
+            const prev = this._g4MatCache.get(m?.id ?? -1);
+            if (prev?.gm) { Object.assign(prev.gm, gm); prev.ver = matVerKey(m); }
+            return gm;
+          });
+          g4.updateMaterial?.(dm.id, gmList);
+        } else {
+          const gm = makeGMat(dm.mat);
+          const mk = dm.mat?.id ?? -1;
+          const prev = this._g4MatCache.get(mk);
+          if (prev?.gm) { Object.assign(prev.gm, gm); prev.ver = matVerKey(dm.mat); }
+          g4.updateMaterial?.(dm.id, gm);
+        }
       }
     }
 

@@ -206,13 +206,17 @@ function extractPostFxEffectOptions(ts, ctorName, newExpr, sf, targetCfg) {
     if (aniso) fParts.push(`anisotropy: ${aniso.getText(sf)}`);
     if (maxDist) fParts.push(`maxDistance: ${maxDist.getText(sf)}`);
     targetCfg.wave3.froxelFog = `{ ${fParts.join(', ')} }`;
-  } else if (ctorName === 'OutlineEffect' || ctorName === 'OutlinePass') {
+  } else if (ctorName === 'OutlineEffect') {
     const width = getObjProp(ts, optObj, 'edgeStrength', sf) ?? getObjProp(ts, optObj, 'outlineWidth', sf);
     const col = getObjProp(ts, optObj, 'visibleEdgeColor', sf) ?? getObjProp(ts, optObj, 'outlineColor', sf);
     const sParts = [`mode: 'toon'`, 'outlineEnabled: true'];
     if (width) sParts.push(`outlineWidth: ${width.getText(sf)}`);
     if (col) sParts.push(`outlineColor: ${col.getText(sf)}`);
     targetCfg.wave3.style = `{ ${sParts.join(', ')} }`;
+  } else if (ctorName === 'OutlinePass') {
+    const selArg = newExpr.arguments?.[3];
+    const idsExpr = selArg ? `(${selArg.getText(sf)}).map((_o) => typeof _o === 'string' ? _o : (_o?.id ?? _o))` : '[]';
+    targetCfg.wave3.selection = { ids: idsExpr, opts: `{ width: 2, color: '#ffcc33' }` };
   } else if (ctorName === 'VignetteEffect') {
     const darkness = getObjProp(ts, optObj, 'darkness', sf);
     targetCfg.environment.vignette = darkness ? darkness.getText(sf) : '0.35';
@@ -255,6 +259,7 @@ function buildApplyToViewerMethod(wave3 = {}) {
   if (wave3.froxelFog) calls.push(`if (this.froxelFog && v?.renderer?.setFroxelFog) v.renderer.setFroxelFog(this.froxelFog);`);
   if (wave3.autoExposure) calls.push(`if (this.autoExposure && v?.renderer?.setAutoExposure) v.renderer.setAutoExposure(this.autoExposure);`);
   if (wave3.style) calls.push(`if (this.style && v?.renderer?.setStyle) v.renderer.setStyle(this.style);`);
+  if (wave3.selection) calls.push(`if (this.selection && v?.setSelection) v.setSelection(this.selection.ids, this.selection.opts);`);
   return `applyToViewer(v) { ${calls.join(' ')} }`;
 }
 
@@ -318,7 +323,10 @@ export function lowerEcosystem(ctx) {
   const positionalAudioVars = new Map(); // varName -> { newNode, listenerExpr, opts, bufferExpr, loopExpr, gainExpr, playStmt, removeStmts }
   const cssObjVars = new Map();          // varName -> { newNode, elExpr, posExpr, removeStmts }
   const cssRendererVars = new Set();
-  const troikaVars = new Map();          // varName -> { newNode, props, hasAdvancedSdf, removeStmts }
+  const troikaVars = new Map();          // varName -> { newNode, props, removeStmts }
+  const transformControlVars = new Map(); // varName -> { newNode, modeExpr, spaceExpr, sizeExpr, attachExpr, removeStmts }
+  const reflectorVars = new Map();       // varName -> { newNode, posExpr, rotExpr, removeStmts }
+  const outlinePassVars = new Map();     // varName -> { newNode, selectedExpr, colorExpr, widthExpr, removeStmts }
   const cannonWorldVars = new Map();     // varName -> { newNode, gravityExpr, removeStmts }
   const removeStmtSet = new Set();
 
@@ -434,6 +442,15 @@ export function lowerEcosystem(ctx) {
           cfg: { ssao: null, toneMapping: null, environment: {}, postFx: {}, wave3: {} },
           removeStmts: [],
         });
+      } else if (threeCtor === 'OutlinePass') {
+        outlinePassVars.set(vName, {
+          newNode: newExpr,
+          selectedExpr: newExpr.arguments?.[3]?.getText(sourceFile) ?? '[]',
+          colorExpr: null,
+          widthExpr: null,
+          removeStmts: [],
+        });
+        pmndrsEffects.set(vName, { ctor: 'OutlinePass', newNode: newExpr, varStmt });
       } else if (pmndrsCtor && PMNDRS_EFFECT_CTORS.has(pmndrsCtor)) {
         pmndrsEffects.set(vName, { ctor: pmndrsCtor, newNode: newExpr, varStmt });
       } else if (pmndrsCtor === 'RenderPass' || pmndrsCtor === 'EffectPass') {
@@ -494,8 +511,23 @@ export function lowerEcosystem(ctx) {
       } else if (troikaCtor === 'Text') {
         troikaVars.set(vName, {
           newNode: newExpr,
-          props: { text: `''`, fontSize: '0.5', color: `'#ffffff'`, pos: '[0, 0, 0]' },
-          hasAdvancedSdf: false,
+          props: { text: `''`, fontSize: '0.5', color: `'#ffffff'`, pos: '[0, 0, 0]', outlineWidth: null, outlineColor: null, maxWidth: null, anchorX: null, anchorY: null, textAlign: null },
+          removeStmts: [],
+        });
+      } else if (threeCtor === 'TransformControls') {
+        transformControlVars.set(vName, {
+          newNode: newExpr,
+          modeExpr: `'translate'`,
+          spaceExpr: `'world'`,
+          sizeExpr: null,
+          attachExpr: null,
+          removeStmts: [],
+        });
+      } else if (threeCtor === 'Reflector') {
+        reflectorVars.set(vName, {
+          newNode: newExpr,
+          posExpr: null,
+          rotExpr: null,
           removeStmts: [],
         });
       } else if (cannonCtor === 'World') {
@@ -654,6 +686,36 @@ export function lowerEcosystem(ctx) {
         troikaVars.get(recv.text).removeStmts.push(node);
       }
 
+      // `transformControls.setMode/setSpace/setSize/attach` & `scene.add(transformControls / transformControls.getHelper())`
+      if (ts.isIdentifier(recv) && transformControlVars.has(recv.text)) {
+        const tc = transformControlVars.get(recv.text);
+        if (method === 'setMode' && args[0]) { tc.modeExpr = args[0].getText(sourceFile); tc.removeStmts.push(node); }
+        else if (method === 'setSpace' && args[0]) { tc.spaceExpr = args[0].getText(sourceFile); tc.removeStmts.push(node); }
+        else if (method === 'setSize' && args[0]) { tc.sizeExpr = args[0].getText(sourceFile); tc.removeStmts.push(node); }
+      }
+      if (method === 'add' && args.length === 1) {
+        const a0 = args[0];
+        if (ts.isIdentifier(a0) && transformControlVars.has(a0.text)) {
+          removeStmtSet.add(node);
+        } else if (
+          ts.isCallExpression(a0) &&
+          ts.isPropertyAccessExpression(a0.expression) &&
+          a0.expression.name.text === 'getHelper' &&
+          ts.isIdentifier(a0.expression.expression) &&
+          transformControlVars.has(a0.expression.expression.text)
+        ) {
+          removeStmtSet.add(node);
+        }
+      }
+
+      // `reflector.position.set(x,y,z)` / `reflector.rotation.set(x,y,z)`
+      if (ts.isPropertyAccessExpression(recv) && ts.isIdentifier(recv.expression) && reflectorVars.has(recv.expression.text) && method === 'set' && args.length >= 3) {
+        const rf = reflectorVars.get(recv.expression.text);
+        const triple = `[${args[0].getText(sourceFile)}, ${args[1].getText(sourceFile)}, ${args[2].getText(sourceFile)}]`;
+        if (recv.name.text === 'position') { rf.posExpr = triple; rf.removeStmts.push(node); }
+        else if (recv.name.text === 'rotation') { rf.rotExpr = triple; rf.removeStmts.push(node); }
+      }
+
       // `cannonWorld.gravity.set(x, y, z)`
       if (
         ts.isPropertyAccessExpression(recv) &&
@@ -684,9 +746,19 @@ export function lowerEcosystem(ctx) {
         if (prop === 'text') { tv.props.text = rhs.getText(sourceFile); tv.removeStmts.push(node); }
         else if (prop === 'fontSize') { tv.props.fontSize = rhs.getText(sourceFile); tv.removeStmts.push(node); }
         else if (prop === 'color') { tv.props.color = lowerColorExpression(rhs, ctx, bindings, localTypes); tv.removeStmts.push(node); }
-        else if (prop === 'sdfGlyphSize' || prop === 'outlineWidth' || prop === 'strokeWidth' || prop === 'curveRadius') {
-          tv.hasAdvancedSdf = true;
-          tv.removeStmts.push(node);
+        else if (prop === 'outlineWidth' || prop === 'strokeWidth') { tv.props.outlineWidth = rhs.getText(sourceFile); tv.removeStmts.push(node); }
+        else if (prop === 'outlineColor' || prop === 'strokeColor') { tv.props.outlineColor = lowerColorExpression(rhs, ctx, bindings, localTypes); tv.removeStmts.push(node); }
+        else if (prop === 'maxWidth') { tv.props.maxWidth = rhs.getText(sourceFile); tv.removeStmts.push(node); }
+        else if (prop === 'anchorX') { tv.props.anchorX = rhs.getText(sourceFile); tv.removeStmts.push(node); }
+        else if (prop === 'anchorY') { tv.props.anchorY = rhs.getText(sourceFile); tv.removeStmts.push(node); }
+        else if (prop === 'textAlign') { tv.props.textAlign = rhs.getText(sourceFile); tv.removeStmts.push(node); }
+        else if (prop === 'sdfGlyphSize' || prop === 'curveRadius') { tv.removeStmts.push(node); }
+      }
+      if (ts.isIdentifier(lhs.expression) && outlinePassVars.has(lhs.expression.text)) {
+        const op = outlinePassVars.get(lhs.expression.text);
+        if (lhs.name.text === 'edgeThickness' || lhs.name.text === 'edgeStrength') {
+          op.widthExpr = rhs.getText(sourceFile);
+          op.removeStmts.push(node);
         }
       }
     }
@@ -702,6 +774,9 @@ export function lowerEcosystem(ctx) {
   for (const a of positionalAudioVars.values()) for (const s of a.removeStmts) removeStmtSet.add(s);
   for (const co of cssObjVars.values()) for (const s of co.removeStmts) removeStmtSet.add(s);
   for (const tv of troikaVars.values()) for (const s of tv.removeStmts) removeStmtSet.add(s);
+  for (const tc of transformControlVars.values()) for (const s of tc.removeStmts) removeStmtSet.add(s);
+  for (const rf of reflectorVars.values()) for (const s of rf.removeStmts) removeStmtSet.add(s);
+  for (const op of outlinePassVars.values()) for (const s of op.removeStmts) removeStmtSet.add(s);
   for (const cw of cannonWorldVars.values()) for (const s of cw.removeStmts) removeStmtSet.add(s);
 
   // Propagate file-level Wave 3 hints to `tier1-scene-math.mjs` (`mountViewer` wiring)
@@ -852,9 +927,17 @@ export function lowerEcosystem(ctx) {
       const rhs = node.expression.right;
       if (lhs.name.text === 'needsUpdate' && ts.isIdentifier(lhs.expression) && (canvasTexVars.has(lhs.expression.text) || videoTexVars.has(lhs.expression.text))) {
         const tName = lhs.expression.text;
-        const rep = `/* dynamic texture update: call ${tName}.syncToViewer(viewer, targetId) or ${tName}.upload(device) */ void ${tName};`;
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:dynamicTextureNeedsUpdate')) {
+        const rep = `viewer.updateTexture(${tName}, ${tName}.source ?? ${tName});`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:dynamicTextureNeedsUpdate->updateTexture')) {
           stats.mediaTexturesLowered++;
+          return;
+        }
+      }
+      if (lhs.name.text === 'selectedObjects' && ts.isIdentifier(lhs.expression) && outlinePassVars.has(lhs.expression.text)) {
+        const rhsExpr = rhs.getText(sourceFile);
+        const rep = `viewer.setSelection((${rhsExpr}).map((_o) => typeof _o === 'string' ? _o : (_o?.id ?? _o)));`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:OutlinePass.selectedObjects->setSelection')) {
+          stats.postprocessingLowered++;
           return;
         }
       }
@@ -979,6 +1062,36 @@ export function lowerEcosystem(ctx) {
         }
       }
 
+      // `SkeletonUtils.retarget(dst, src, opts?)` / `SkeletonUtils.retargetClip(dst, src, clip, opts?)` -> `@gelatin/engine/anim/graph`
+      if (
+        (method === 'retarget' || method === 'retargetClip') &&
+        args.length >= 2 &&
+        ts.isIdentifier(recv) &&
+        (recv.text === 'SkeletonUtils' || bindings.named.get(recv.text)?.importedName === 'SkeletonUtils')
+      ) {
+        addImport(ctx, '@gelatin/engine/anim/graph', 'createRetargetMap');
+        const dstExpr = args[0].getText(sourceFile);
+        const srcExpr = args[1].getText(sourceFile);
+        if (method === 'retarget') {
+          addImport(ctx, '@gelatin/engine/anim/graph', 'retargetPose');
+          const optArg = args[2] ? `, ${args[2].getText(sourceFile)}` : '';
+          const rep = `retargetPose(${srcExpr}, ${dstExpr}, createRetargetMap(${srcExpr}, ${dstExpr}${optArg}))`;
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:SkeletonUtils.retarget->retargetPose')) {
+            stats.skinnedCrowdsLowered++;
+            return;
+          }
+        } else if (args.length >= 3) {
+          addImport(ctx, '@gelatin/engine/anim/graph', 'retargetClip');
+          const clipExpr = args[2].getText(sourceFile);
+          const optArg = args[3] ? `, ${args[3].getText(sourceFile)}` : '';
+          const rep = `retargetClip(${clipExpr}, createRetargetMap(${srcExpr}, ${dstExpr}${optArg})${optArg})`;
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:SkeletonUtils.retargetClip->retargetClip')) {
+            stats.skinnedCrowdsLowered++;
+            return;
+          }
+        }
+      }
+
       // `SkeletonUtils.clone(src)` -> native crowd-instanced shallow scene/mesh clone preserving shared `skinIndex`
       if (
         method === 'clone' &&
@@ -1022,10 +1135,25 @@ export function lowerEcosystem(ctx) {
             return;
           }
         } else if (troikaVars.has(argName)) {
-          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `${recvText}.add('${argName}', ${argName}.mesh, ${argName}.material, { pos: ${argName}.pos })`, 'ecosystem:scene.add(troikaText)')) {
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `viewer.addText('${argName}', ${argName}.text, ${argName})`, 'ecosystem:scene.add(troikaText)->addText')) {
             stats.overlayTextLowered++;
             return;
           }
+        } else if (reflectorVars.has(argName)) {
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `viewer.addPlanarMirror('${argName}', ${argName})`, 'ecosystem:scene.add(Reflector)->addPlanarMirror')) {
+            stats.primitivesLowered++;
+            return;
+          }
+        }
+      }
+
+      // `controls.attach(mesh)` on TransformControls -> `controls.attach(mesh?.id ?? mesh)`
+      if (ts.isIdentifier(recv) && transformControlVars.has(recv.text) && method === 'attach' && args[0]) {
+        const targetArg = args[0].getText(sourceFile);
+        const targetIdExpr = ts.isIdentifier(args[0]) ? JSON.stringify(args[0].text) : `(${targetArg}?.id ?? ${targetArg})`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `${recv.text}.attach(${targetIdExpr})`, 'ecosystem:TransformControls.attach')) {
+          stats.primitivesLowered++;
+          return;
         }
       }
 
@@ -1042,6 +1170,33 @@ export function lowerEcosystem(ctx) {
         const marker = emitWebXrWorkItem(node, `${recv.getText(sourceFile)}.${method}(...)`);
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `/* ${marker} */ null`, `ecosystem:webxr-${method}`)) {
           return;
+        }
+      }
+    }
+
+    // B2. Direct named calls `retarget(...)` / `retargetClip(...)` imported from `three/addons/utils/SkeletonUtils.js`
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const imp = bindings.named.get(node.expression.text);
+      const args = node.arguments ?? [];
+      if (imp && /SkeletonUtils/i.test(imp.specifier ?? '')) {
+        if (imp.importedName === 'retarget' && args.length >= 2) {
+          addImport(ctx, '@gelatin/engine/anim/graph', 'createRetargetMap');
+          addImport(ctx, '@gelatin/engine/anim/graph', 'retargetPose');
+          const dstExpr = args[0].getText(sourceFile), srcExpr = args[1].getText(sourceFile);
+          const optArg = args[2] ? `, ${args[2].getText(sourceFile)}` : '';
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `retargetPose(${srcExpr}, ${dstExpr}, createRetargetMap(${srcExpr}, ${dstExpr}${optArg}))`, 'ecosystem:retarget->retargetPose')) {
+            stats.skinnedCrowdsLowered++;
+            return;
+          }
+        } else if (imp.importedName === 'retargetClip' && args.length >= 3) {
+          addImport(ctx, '@gelatin/engine/anim/graph', 'createRetargetMap');
+          addImport(ctx, '@gelatin/engine/anim/graph', 'retargetClip');
+          const dstExpr = args[0].getText(sourceFile), srcExpr = args[1].getText(sourceFile), clipExpr = args[2].getText(sourceFile);
+          const optArg = args[3] ? `, ${args[3].getText(sourceFile)}` : '';
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `retargetClip(${clipExpr}, createRetargetMap(${srcExpr}, ${dstExpr}${optArg})${optArg})`, 'ecosystem:retargetClip->retargetClip')) {
+            stats.skinnedCrowdsLowered++;
+            return;
+          }
         }
       }
     }
@@ -1076,7 +1231,7 @@ export function lowerEcosystem(ctx) {
           return;
         }
       }
-      if (pmndrsCtor && PMNDRS_EFFECT_CTORS.has(pmndrsCtor)) {
+      if (pmndrsCtor && PMNDRS_EFFECT_CTORS.has(pmndrsCtor) && threeCtor !== 'OutlinePass') {
         const tmp = { ssao: null, toneMapping: null, environment: {}, postFx: {}, wave3: {} };
         extractPostFxEffectOptions(ts, pmndrsCtor, node, sourceFile, tmp);
         if (Object.keys(tmp.wave3).length > 0) {
@@ -1149,22 +1304,78 @@ export function lowerEcosystem(ctx) {
         }
       }
 
-      // 2. `CanvasTexture` / `VideoTexture`
+      // 2. `CanvasTexture` / `VideoTexture` -> Wave 6 zero-copy `viewer.createExternalTexture` / `viewer.updateTexture`
       if (threeCtor === 'CanvasTexture') {
-        addImport(ctx, '@gelatin/engine/compute', 'uploadTexture');
         const cExpr = args[0]?.getText(sourceFile) ?? 'canvas';
-        const rep = `{ source: ${cExpr}, width: ${cExpr}.width, height: ${cExpr}.height, format: 'rgba8unorm-srgb', syncToViewer: (viewer, id, slot = 'baseColorTexture') => viewer.setTexture(id, slot, ${cExpr}), upload: (device) => uploadTexture(device, { width: ${cExpr}.width, height: ${cExpr}.height, data: ${cExpr}.getContext('2d').getImageData(0, 0, ${cExpr}.width, ${cExpr}.height).data, format: 'rgba8unorm-srgb' }) }`;
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:CanvasTexture->native')) {
+        const rep = `{ source: ${cExpr}, dynamic: true, width: ${cExpr}.width, height: ${cExpr}.height, format: 'rgba8unorm-srgb', attach: (viewer) => viewer.createExternalTexture(${cExpr}, { autoUpdate: false }), update: (viewer, handle) => viewer.updateTexture(handle ?? ${cExpr}, ${cExpr}) }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:CanvasTexture->createExternalTexture')) {
           stats.mediaTexturesLowered++;
           return;
         }
       }
       if (threeCtor === 'VideoTexture') {
-        addImport(ctx, '@gelatin/engine/compute', 'uploadTexture');
         const vExpr = args[0]?.getText(sourceFile) ?? 'video';
-        const rep = `{ source: ${vExpr}, width: ${vExpr}.videoWidth || 1, height: ${vExpr}.videoHeight || 1, format: 'rgba8unorm-srgb', syncToViewer: (viewer, id, slot = 'baseColorTexture') => { if (${vExpr}.readyState >= 2) viewer.setTexture(id, slot, ${vExpr}); }, upload: (device, rgba) => uploadTexture(device, { width: ${vExpr}.videoWidth || 1, height: ${vExpr}.videoHeight || 1, data: rgba, format: 'rgba8unorm-srgb' }) }`;
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:VideoTexture->native')) {
+        const rep = `{ source: ${vExpr}, dynamic: true, isVideoTexture: true, width: ${vExpr}.videoWidth || 1, height: ${vExpr}.videoHeight || 1, format: 'rgba8unorm-srgb', attach: (viewer) => viewer.createExternalTexture(${vExpr}, { autoUpdate: true }), update: (viewer, handle) => { if (${vExpr}.readyState >= 2) viewer.updateTexture(handle ?? ${vExpr}, ${vExpr}); } }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:VideoTexture->createExternalTexture')) {
           stats.mediaTexturesLowered++;
+          return;
+        }
+      }
+
+      // 2b. `TransformControls` -> Wave 6 native `viewer.createTransformGizmo(...)`
+      if (threeCtor === 'TransformControls') {
+        let tc = null;
+        for (const v of transformControlVars.values()) if (v.newNode === node) tc = v;
+        const opts = [`mode: ${tc?.modeExpr ?? `'translate'`}`, `space: ${tc?.spaceExpr ?? `'world'`}`];
+        if (tc?.sizeExpr) opts.push(`size: ${tc.sizeExpr}`);
+        const rep = `viewer.createTransformGizmo({ ${opts.join(', ')} })`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:TransformControls->createTransformGizmo')) {
+          stats.primitivesLowered++;
+          return;
+        }
+      }
+
+      // 2c. `Reflector` -> Wave 6 native `viewer.addPlanarMirror(...)`
+      if (threeCtor === 'Reflector') {
+        let rf = null;
+        for (const v of reflectorVars.values()) if (v.newNode === node) rf = v;
+        const gText = lowerInlineGeomArg(args[0], 'null');
+        const optNode = args[1];
+        const parts = [`mesh: ${gText}`];
+        if (rf?.posExpr) parts.push(`pos: ${rf.posExpr}`);
+        if (rf?.rotExpr) parts.push(`rot: ${rf.rotExpr}`);
+        const col = getObjProp(ts, optNode, 'color', sourceFile);
+        const tw = getObjProp(ts, optNode, 'textureWidth', sourceFile);
+        const th = getObjProp(ts, optNode, 'textureHeight', sourceFile);
+        const cb = getObjProp(ts, optNode, 'clipBias', sourceFile);
+        const rs = getObjProp(ts, optNode, 'resolutionScale', sourceFile);
+        const rg = getObjProp(ts, optNode, 'roughness', sourceFile);
+        if (col) parts.push(`color: ${lowerColorExpression(col, ctx, bindings, localTypes)}`);
+        if (tw) parts.push(`textureWidth: ${tw.getText(sourceFile)}`);
+        if (th) parts.push(`textureHeight: ${th.getText(sourceFile)}`);
+        if (cb) parts.push(`clipBias: ${cb.getText(sourceFile)}`);
+        parts.push(`resolutionScale: ${rs ? rs.getText(sourceFile) : '0.5'}`);
+        if (rg) parts.push(`roughness: ${rg.getText(sourceFile)}`);
+        const desc = `{ ${parts.join(', ')} }`;
+        const rep = `{ kind: 'planarMirror', ...(${desc}), attach: (viewer, id = 'mirror') => viewer.addPlanarMirror(id, ${desc}) }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:Reflector->addPlanarMirror')) {
+          stats.primitivesLowered++;
+          return;
+        }
+      }
+
+      // 2d. Standalone `OutlinePass` -> Wave 6 native JFA `viewer.setSelection(...)`
+      if (threeCtor === 'OutlinePass') {
+        let op = null;
+        for (const v of outlinePassVars.values()) if (v.newNode === node) op = v;
+        const selExpr = op?.selectedExpr ?? args[3]?.getText(sourceFile) ?? '[]';
+        const optParts = [];
+        if (op?.widthExpr) optParts.push(`width: ${op.widthExpr}`);
+        if (op?.colorExpr) optParts.push(`color: ${op.colorExpr}`);
+        const optsStr = optParts.length ? `, { ${optParts.join(', ')} }` : '';
+        const rep = `{ kind: 'selectionOutline', selectedObjects: ${selExpr}, apply: (viewer) => viewer.setSelection((${selExpr}).map((_o) => typeof _o === 'string' ? _o : (_o?.id ?? _o))${optsStr}) }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:OutlinePass->setSelection')) {
+          stats.postprocessingLowered++;
           return;
         }
       }
@@ -1307,38 +1518,25 @@ export function lowerEcosystem(ctx) {
         }
       }
 
-      // 8. `troika-three-text` `new Text()`
+      // 8. `troika-three-text` `new Text()` -> Wave 6 native MSDF/Unicode `viewer.addText(...)` (0 Tier-3 escalations!)
       if (troikaCtor === 'Text') {
-        addImport(ctx, '@gelatin/engine', 'plane');
-        addImport(ctx, '@gelatin/engine', 'transformMesh');
-        addImport(ctx, '@gelatin/engine', 'mat4');
         let tv = null;
-        for (const t of troikaVars.values()) if (t.newNode === node) tv = t;
+        let tvName = 'text_label';
+        for (const [k, t] of troikaVars.entries()) if (t.newNode === node) { tv = t; tvName = k; }
         const text = tv?.props.text ?? `''`;
         const fontSize = tv?.props.fontSize ?? '0.5';
         const color = tv?.props.color ?? `'#ffffff'`;
         const pos = tv?.props.pos ?? '[0, 0, 0]';
-        let sdfMarker = '';
-        if (tv?.hasAdvancedSdf) {
-          const lc = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
-          const workId = makeSlugId('MIG-SDF-TEXT', relFile, lc.line + 1);
-          const marker = formatBlockingMarker(workId);
-          sdfMarker = `/* ${marker} */ `;
-          if (Array.isArray(ctx.workItems)) {
-            ctx.workItems.push(createWorkItem({
-              id: workId,
-              category: 'unclassified_tier3',
-              files: [relFile],
-              legacyConstructs: ['troika-three-text SDF outline/stroke/curveRadius'],
-              targetGelatinApi: ['@gelatin/engine/geom#text3D', '@gelatin/engine/field#defineMaterial'],
-              invariants: ['crisp_sdf_glyph_rendering'],
-              blockingGate0Marker: marker,
-              description: 'Upgrade procedural canvas text fallback to MSDF/text3D for advanced Troika SDF outline/stroke/curveRadius options.',
-            }));
-          }
-        }
-        const rep = `${sdfMarker}((_txt, _sz, _col) => { const _c = typeof document !== 'undefined' ? document.createElement('canvas') : null; if (_c) { _c.width = 512; _c.height = 128; const _ctx = _c.getContext('2d'); if (_ctx) { _ctx.fillStyle = _col; _ctx.font = 'bold 48px sans-serif'; _ctx.textAlign = 'center'; _ctx.textBaseline = 'middle'; _ctx.fillText(String(_txt), 256, 64); } } return { mesh: transformMesh(plane((_sz) * 4, _sz), mat4.fromTRS(null, [Math.PI / 2, 0, 0])), material: { unlit: true, alphaMode: 'BLEND', doubleSided: true, color: _col, baseColorTexture: _c }, pos: ${pos} }; })(${text}, ${fontSize}, ${color})`;
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:troika-Text->canvasPlane')) {
+        const optFields = [`text: ${text}`, `fontSize: ${fontSize}`, `color: ${color}`, `pos: ${pos}`];
+        if (tv?.props.outlineWidth) optFields.push(`outlineWidth: ${tv.props.outlineWidth}`);
+        if (tv?.props.outlineColor) optFields.push(`outlineColor: ${tv.props.outlineColor}`);
+        if (tv?.props.maxWidth) optFields.push(`maxWidth: ${tv.props.maxWidth}`);
+        if (tv?.props.anchorX) optFields.push(`anchorX: ${tv.props.anchorX}`);
+        if (tv?.props.anchorY) optFields.push(`anchorY: ${tv.props.anchorY}`);
+        if (tv?.props.textAlign) optFields.push(`align: ${tv.props.textAlign}`);
+        const optLiteral = `{ ${optFields.join(', ')} }`;
+        const rep = `{ ...(${optLiteral}), attach: (viewer, id = ${JSON.stringify(tvName)}) => viewer.addText(id, ${text}, ${optLiteral}) }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:troika-Text->viewer.addText')) {
           stats.overlayTextLowered++;
           return;
         }

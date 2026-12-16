@@ -1182,9 +1182,16 @@ export class Spherical {
 }
 
 export class Curve {
-  constructor() { this.arcLengthDivisions = 200; }
+  constructor() {
+    this.arcLengthDivisions = 200;
+    this.cacheArcLengths = null;
+    this.needsUpdate = false;
+  }
   getPoint() { return new Vector3(); }
-  getPointAt(u, out) { return this.getPoint(u, out); }
+  getPointAt(u, out) {
+    const t = this.getUtoTmapping(MathUtils.clamp(u, 0, 1));
+    return this.getPoint(t, out);
+  }
   getPoints(divisions = 5) {
     const pts = [];
     for (let d = 0; d <= divisions; d++) pts.push(this.getPoint(d / divisions));
@@ -1195,30 +1202,133 @@ export class Curve {
     for (let d = 0; d <= divisions; d++) pts.push(this.getPointAt(d / divisions));
     return pts;
   }
+  getLength() {
+    const lengths = this.getLengths();
+    return lengths[lengths.length - 1];
+  }
+  getLengths(divisions = this.arcLengthDivisions) {
+    if (this.cacheArcLengths && this.cacheArcLengths.length === divisions + 1 && !this.needsUpdate) {
+      return this.cacheArcLengths;
+    }
+    this.needsUpdate = false;
+    const cache = [0];
+    let last = this.getPoint(0);
+    let sum = 0;
+    for (let p = 1; p <= divisions; p++) {
+      const current = this.getPoint(p / divisions);
+      const dx = current.x - last.x;
+      const dy = current.y - last.y;
+      const dz = (current.z ?? 0) - (last.z ?? 0);
+      sum += Math.hypot(dx, dy, dz);
+      cache.push(sum);
+      last = current;
+    }
+    this.cacheArcLengths = cache;
+    return cache;
+  }
+  updateArcLengths() {
+    this.needsUpdate = true;
+    this.getLengths();
+  }
+  getUtoTmapping(u, distance) {
+    const arcLengths = this.getLengths();
+    const il = arcLengths.length;
+    const totalLength = arcLengths[il - 1];
+    if (totalLength <= 1e-12) return MathUtils.clamp(u, 0, 1);
+    const targetArcLength = distance !== undefined ? distance : u * totalLength;
+    if (targetArcLength <= 0) return 0;
+    if (targetArcLength >= totalLength) return 1;
+    let low = 0, high = il - 1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      const cmp = arcLengths[mid] - targetArcLength;
+      if (cmp < 0) low = mid + 1;
+      else if (cmp > 0) high = mid - 1;
+      else return mid / (il - 1);
+    }
+    const i = Math.max(0, Math.min(il - 2, high));
+    const lenBefore = arcLengths[i];
+    const segLen = arcLengths[i + 1] - lenBefore;
+    const frac = segLen > 1e-12 ? (targetArcLength - lenBefore) / segLen : 0;
+    return (i + frac) / (il - 1);
+  }
   getTangent(t, out = new Vector3()) {
     const d = 1e-4, t1 = Math.max(0, t - d), t2 = Math.min(1, t + d);
-    return out.subVectors(this.getPoint(t2), this.getPoint(t1)).normalize();
+    const p1 = this.getPoint(t1), p2 = this.getPoint(t2);
+    out.set(p2.x - p1.x, p2.y - p1.y, (p2.z ?? 0) - (p1.z ?? 0));
+    if (out.lengthSq() > 1e-16) return out.normalize();
+    return out.set(1, 0, 0);
   }
-  getLength() {
-    const pts = this.getPoints(32); let len = 0;
-    for (let i = 1; i < pts.length; i++) len += pts[i].distanceTo(pts[i - 1]);
-    return len;
+  getTangentAt(u, out) {
+    const t = this.getUtoTmapping(MathUtils.clamp(u, 0, 1));
+    return this.getTangent(t, out);
   }
+  /**
+   * Compute twist-free Rotation-Minimizing Frames (RMF) using Wang-Jüttler-Zheng-Liu (2008)
+   * double reflection, avoiding Frenet-Serret inflection flips. Closed loops apply uniform
+   * end-to-end twist correction so frame 0 and frame `segments` match smoothly.
+   */
   computeFrenetFrames(segments, closed = false) {
-    const tangents = [], normals = [], binormals = [];
-    for (let i = 0; i <= segments; i++) tangents.push(this.getTangent(i / segments, new Vector3()));
-    const n0 = new Vector3();
+    const segs = Math.max(1, Math.floor(segments));
+    const positions = new Array(segs + 1);
+    const tangents = new Array(segs + 1);
+    const normals = new Array(segs + 1);
+    const binormals = new Array(segs + 1);
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      positions[i] = this.getPointAt(u, new Vector3());
+      tangents[i] = this.getTangentAt(u, new Vector3());
+    }
+    // Initial normal orthogonal to t0 using the least-aligned cardinal axis
     const t0 = tangents[0];
-    const ax = Math.abs(t0.x) < 0.9 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
-    n0.crossVectors(t0, ax).normalize();
-    normals.push(n0);
-    binormals.push(new Vector3().crossVectors(t0, n0).normalize());
-    for (let i = 1; i <= segments; i++) {
-      const prevN = normals[i - 1].clone(), prevT = tangents[i - 1], curT = tangents[i];
-      const axis = new Vector3().crossVectors(prevT, curT);
-      if (axis.length() > 1e-6) { axis.normalize(); prevN.applyAxisAngle(axis, Math.acos(MathUtils.clamp(prevT.dot(curT), -1, 1))); }
-      normals.push(prevN);
-      binormals.push(new Vector3().crossVectors(curT, prevN).normalize());
+    const ax = Math.abs(t0.x), ay = Math.abs(t0.y), az = Math.abs(t0.z);
+    const refAxis = (ax <= ay && ax <= az)
+      ? new Vector3(1, 0, 0)
+      : (ay <= az ? new Vector3(0, 1, 0) : new Vector3(0, 0, 1));
+    const n0 = new Vector3().crossVectors(t0, refAxis).normalize();
+    normals[0] = n0;
+    binormals[0] = new Vector3().crossVectors(t0, n0).normalize();
+
+    const v1 = new Vector3(), rL = new Vector3(), tL = new Vector3(), v2 = new Vector3();
+    for (let i = 0; i < segs; i++) {
+      const prevN = normals[i];
+      const prevT = tangents[i];
+      const curT = tangents[i + 1];
+      v1.subVectors(positions[i + 1], positions[i]);
+      const c1 = v1.dot(v1);
+      let nextN;
+      if (c1 > 1e-12) {
+        const k1 = (2 / c1) * v1.dot(prevN);
+        rL.copy(prevN).addScaledVector(v1, -k1);
+        const k2 = (2 / c1) * v1.dot(prevT);
+        tL.copy(prevT).addScaledVector(v1, -k2);
+        v2.subVectors(curT, tL);
+        const c2 = v2.dot(v2);
+        nextN = c2 > 1e-12
+          ? rL.clone().addScaledVector(v2, -(2 / c2) * v2.dot(rL))
+          : rL.clone();
+      } else {
+        nextN = prevN.clone();
+      }
+      // Gram-Schmidt re-orthogonalize against curT
+      nextN.addScaledVector(curT, -nextN.dot(curT));
+      if (nextN.lengthSq() > 1e-12) nextN.normalize();
+      else {
+        const alt = Math.abs(curT.x) < 0.9 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+        nextN.crossVectors(curT, alt).normalize();
+      }
+      normals[i + 1] = nextN;
+      binormals[i + 1] = new Vector3().crossVectors(curT, nextN).normalize();
+    }
+
+    if (closed) {
+      let theta = Math.acos(MathUtils.clamp(normals[0].dot(normals[segs]), -1, 1)) / segs;
+      const cross0 = new Vector3().crossVectors(normals[0], normals[segs]);
+      if (tangents[0].dot(cross0) > 0) theta = -theta;
+      for (let i = 1; i <= segs; i++) {
+        normals[i].applyAxisAngle(tangents[i], theta * i).normalize();
+        binormals[i].crossVectors(tangents[i], normals[i]).normalize();
+      }
     }
     return { tangents, normals, binormals };
   }
@@ -1307,6 +1417,17 @@ export class CubicBezierCurve3 extends Curve {
       u3 * (this.v0.z ?? 0) + u2t * (this.v1.z ?? 0) + ut2 * (this.v2.z ?? 0) + t3 * (this.v3.z ?? 0),
     );
   }
+  getTangent(t, out = new Vector3()) {
+    const u = 1 - t;
+    const a = 3 * u * u, b = 6 * u * t, c = 3 * t * t;
+    out.set(
+      a * (this.v1.x - this.v0.x) + b * (this.v2.x - this.v1.x) + c * (this.v3.x - this.v2.x),
+      a * (this.v1.y - this.v0.y) + b * (this.v2.y - this.v1.y) + c * (this.v3.y - this.v2.y),
+      a * ((this.v1.z ?? 0) - (this.v0.z ?? 0)) + b * ((this.v2.z ?? 0) - (this.v1.z ?? 0)) + c * ((this.v3.z ?? 0) - (this.v2.z ?? 0)),
+    );
+    if (out.lengthSq() > 1e-14) return out.normalize();
+    return super.getTangent(t, out);
+  }
 }
 
 export class Timer {
@@ -1366,27 +1487,172 @@ export class Timer {
   }
 }
 
+function _evalHermiteCubic(x0, x1, x2, x3, w, dt0, dt1, dt2, uniformTension) {
+  let t1, t2;
+  if (uniformTension !== null) {
+    t1 = uniformTension * (x2 - x0);
+    t2 = uniformTension * (x3 - x1);
+  } else {
+    t1 = ((x1 - x0) / dt0 - (x2 - x0) / (dt0 + dt1) + (x2 - x1) / dt1) * dt1;
+    t2 = ((x2 - x1) / dt1 - (x3 - x1) / (dt1 + dt2) + (x3 - x2) / dt2) * dt1;
+  }
+  const c0 = x1;
+  const c1 = t1;
+  const c2 = -3 * x1 + 3 * x2 - t2 - 2 * t1;
+  const c3 = 2 * x1 - 2 * x2 + t2 + t1;
+  return ((c3 * w + c2) * w + c1) * w + c0;
+}
+
 export class CatmullRomCurve3 extends Curve {
   constructor(points = [], closed = false, curveType = 'centripetal', tension = 0.5) {
     super();
     this.isCatmullRomCurve3 = true;
-    this.points = points; this.closed = closed; this.curveType = curveType; this.tension = tension;
+    this.type = 'CatmullRomCurve3';
+    this.points = points;
+    this.closed = closed;
+    this.curveType = curveType;
+    this.tension = tension;
   }
   getPoint(t, out = new Vector3()) {
     const pts = this.points, l = pts.length;
     if (l === 0) return out.set(0, 0, 0);
     if (l === 1) return out.copy(pts[0]);
-    const p = (l - (this.closed ? 0 : 1)) * t;
+    const tc = MathUtils.clamp(t, 0, 1);
+    const p = (l - (this.closed ? 0 : 1)) * tc;
     let i = Math.floor(p), w = p - i;
-    if (this.closed) i = ((i % l) + l) % l;
-    else if (w === 0 && i === l - 1) { i = l - 2; w = 1; }
-    const p0 = pts[this.closed ? (i - 1 + l) % l : Math.max(0, i - 1)];
+    if (this.closed) {
+      i = ((i % l) + l) % l;
+    } else if (w === 0 && i === l - 1) {
+      i = l - 2; w = 1;
+    }
     const p1 = pts[i % l];
     const p2 = pts[(i + 1) % l];
-    const p3 = pts[this.closed ? (i + 2) % l : Math.min(l - 1, i + 2)];
-    const w2 = w * w, w3 = w2 * w;
-    const cr = (a, b, c, d) => 0.5 * ((2 * b) + (-a + c) * w + (2 * a - 5 * b + 4 * c - d) * w2 + (-a + 3 * b - 3 * c + d) * w3);
-    return out.set(cr(p0.x, p1.x, p2.x, p3.x), cr(p0.y, p1.y, p2.y, p3.y), cr(p0.z, p1.z, p2.z, p3.z));
+    let p0, p3;
+    if (this.closed || i > 0) {
+      p0 = pts[(i - 1 + l) % l];
+    } else {
+      p0 = new Vector3().subVectors(p1, p2).add(p1);
+    }
+    if (this.closed || i + 2 < l) {
+      p3 = pts[(i + 2) % l];
+    } else {
+      p3 = new Vector3().subVectors(p2, p1).add(p2);
+    }
+    if (this.curveType === 'centripetal' || this.curveType === 'chordal') {
+      const pow = this.curveType === 'chordal' ? 0.5 : 0.25;
+      let dt0 = Math.pow(p0.distanceToSquared(p1), pow);
+      let dt1 = Math.pow(p1.distanceToSquared(p2), pow);
+      let dt2 = Math.pow(p2.distanceToSquared(p3), pow);
+      if (dt1 < 1e-4) dt1 = 1.0;
+      if (dt0 < 1e-4) dt0 = dt1;
+      if (dt2 < 1e-4) dt2 = dt1;
+      return out.set(
+        _evalHermiteCubic(p0.x, p1.x, p2.x, p3.x, w, dt0, dt1, dt2, null),
+        _evalHermiteCubic(p0.y, p1.y, p2.y, p3.y, w, dt0, dt1, dt2, null),
+        _evalHermiteCubic(p0.z, p1.z, p2.z, p3.z, w, dt0, dt1, dt2, null),
+      );
+    }
+    const tension = this.tension ?? 0.5;
+    return out.set(
+      _evalHermiteCubic(p0.x, p1.x, p2.x, p3.x, w, 1, 1, 1, tension),
+      _evalHermiteCubic(p0.y, p1.y, p2.y, p3.y, w, 1, 1, 1, tension),
+      _evalHermiteCubic(p0.z, p1.z, p2.z, p3.z, w, 1, 1, 1, tension),
+    );
+  }
+}
+
+function _buildClampedKnots(nPoints, degree) {
+  const m = nPoints + degree + 1;
+  const knots = new Array(m);
+  const interior = nPoints - degree;
+  for (let i = 0; i < m; i++) {
+    if (i <= degree) knots[i] = 0;
+    else if (i >= nPoints) knots[i] = 1;
+    else knots[i] = (i - degree) / Math.max(1, interior);
+  }
+  return knots;
+}
+
+function _nurbsFindSpan(p, u, U) {
+  const n = U.length - p - 2;
+  if (u >= U[n + 1]) return n;
+  if (u <= U[p]) return p;
+  let low = p, high = n + 1;
+  let mid = (low + high) >> 1;
+  while (u < U[mid] || u >= U[mid + 1]) {
+    if (u < U[mid]) high = mid;
+    else low = mid;
+    mid = (low + high) >> 1;
+  }
+  return mid;
+}
+
+function _nurbsBasisFunctions(span, u, p, U) {
+  const N = new Array(p + 1).fill(0);
+  const left = new Array(p + 1).fill(0);
+  const right = new Array(p + 1).fill(0);
+  N[0] = 1;
+  for (let j = 1; j <= p; j++) {
+    left[j] = u - U[span + 1 - j];
+    right[j] = U[span + j] - u;
+    let saved = 0;
+    for (let r = 0; r < j; r++) {
+      const denom = right[r + 1] + left[j - r];
+      const temp = denom !== 0 ? N[r] / denom : 0;
+      N[r] = saved + right[r + 1] * temp;
+      saved = left[j - r] * temp;
+    }
+    N[j] = saved;
+  }
+  return N;
+}
+
+/**
+ * Rational B-Spline (NURBS) curve supporting both Three.js `new NURBSCurve(degree, knots, controlPoints, startKnot, endKnot)`
+ * and auto-clamped knot vectors when `knots` is omitted/null. Evaluated via Cox-de Boor recursion.
+ */
+export class NURBSCurve extends Curve {
+  constructor(degree = 3, knots = null, controlPoints = [], startKnot = 0, endKnot = null) {
+    super();
+    this.isNURBSCurve = true;
+    this.type = 'NURBSCurve';
+    this.controlPoints = (controlPoints ?? []).map((p) => ({
+      x: p.x ?? p[0] ?? 0,
+      y: p.y ?? p[1] ?? 0,
+      z: p.z ?? p[2] ?? 0,
+      w: p.w ?? p[3] ?? 1,
+    }));
+    const n = this.controlPoints.length;
+    this.degree = n > 0 ? Math.max(1, Math.min(Math.floor(degree), n - 1)) : Math.max(1, Math.floor(degree));
+    this.knots = Array.isArray(knots) && knots.length >= n + this.degree + 1
+      ? knots.slice()
+      : (n > 0 ? _buildClampedKnots(n, this.degree) : []);
+    this.startKnot = startKnot ?? 0;
+    this.endKnot = endKnot ?? Math.max(0, this.knots.length - 1);
+  }
+  getPoint(t, out = new Vector3()) {
+    const P = this.controlPoints;
+    const n = P.length;
+    if (n === 0) return out.set(0, 0, 0);
+    if (n === 1) return out.set(P[0].x, P[0].y, P[0].z);
+    const U = this.knots;
+    const p = this.degree;
+    const uMin = U[this.startKnot] ?? U[p] ?? 0;
+    const uMax = U[this.endKnot] ?? U[n] ?? 1;
+    const u = MathUtils.clamp(uMin + MathUtils.clamp(t, 0, 1) * (uMax - uMin), U[p], U[n]);
+    const span = _nurbsFindSpan(p, u, U);
+    const N = _nurbsBasisFunctions(span, u, p, U);
+    let hx = 0, hy = 0, hz = 0, hw = 0;
+    for (let j = 0; j <= p; j++) {
+      const cp = P[span - p + j];
+      const bw = N[j] * (cp.w ?? 1);
+      hx += bw * cp.x;
+      hy += bw * cp.y;
+      hz += bw * cp.z;
+      hw += bw;
+    }
+    const invW = Math.abs(hw) > 1e-12 ? 1 / hw : 1;
+    return out.set(hx * invW, hy * invW, hz * invW);
   }
 }
 

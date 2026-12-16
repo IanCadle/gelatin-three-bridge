@@ -1,6 +1,15 @@
 // Three.js r187 spec-compatible BufferAttribute, BufferGeometry, InstancedBufferGeometry & procedural shapes.
 import { StaticDrawUsage } from './constants.mjs';
-import { Box3, EventDispatcher, Matrix3, Matrix4, MathUtils, ShapeUtils, Sphere, Vector2, Vector3 } from './math.mjs';
+import {
+  Box3, CatmullRomCurve3, CubicBezierCurve, CubicBezierCurve3, Curve, EventDispatcher,
+  LineCurve3, Matrix3, Matrix4, MathUtils, NURBSCurve, QuadraticBezierCurve,
+  QuadraticBezierCurve3, ShapeUtils, Sphere, Vector2, Vector3,
+} from './math.mjs';
+
+export {
+  CatmullRomCurve3, CubicBezierCurve, CubicBezierCurve3, Curve,
+  LineCurve3, NURBSCurve, QuadraticBezierCurve, QuadraticBezierCurve3,
+};
 
 let _geomId = 1;
 
@@ -150,8 +159,8 @@ export class BufferGeometry extends EventDispatcher {
   getAttribute(name) { return this.attributes[name]; }
   deleteAttribute(name) { delete this.attributes[name]; this._g4Cache = null; return this; }
   hasAttribute(name) { return this.attributes[name] !== undefined; }
-  addGroup(start, count, materialIndex = 0) { this.groups.push({ start, count, materialIndex }); }
-  clearGroups() { this.groups.length = 0; }
+  addGroup(start, count, materialIndex = 0) { this.groups.push({ start, count, materialIndex }); this._g4Cache = null; }
+  clearGroups() { this.groups.length = 0; this._g4Cache = null; }
   setDrawRange(start, count) { this.drawRange.start = start; this.drawRange.count = count; }
 
   applyMatrix4(m) {
@@ -741,15 +750,18 @@ export class TubeGeometry extends BufferGeometry {
   constructor(path, tubularSegments = 64, radius = 1, radialSegments = 8, closed = false) {
     super();
     this.type = 'TubeGeometry';
+    this.parameters = { path, tubularSegments, radius, radialSegments, closed };
     const frames = path.computeFrenetFrames(tubularSegments, closed);
     const pos = [], nrm = [], uv = [], idx = [], P = new Vector3();
     for (let i = 0; i <= tubularSegments; i++) {
-      path.getPointAt(i / tubularSegments, P);
+      const u = i / tubularSegments;
+      path.getPointAt(u, P);
+      const r = typeof radius === 'function' ? radius(u) : radius;
       const N = frames.normals[i], B = frames.binormals[i];
       for (let j = 0; j <= radialSegments; j++) {
         const v = (j / radialSegments) * Math.PI * 2, sin = Math.sin(v), cos = -Math.cos(v);
         const nx = cos * N.x + sin * B.x, ny = cos * N.y + sin * B.y, nz = cos * N.z + sin * B.z;
-        nrm.push(nx, ny, nz); pos.push(P.x + radius * nx, P.y + radius * ny, P.z + radius * nz); uv.push(i / tubularSegments, j / radialSegments);
+        nrm.push(nx, ny, nz); pos.push(P.x + r * nx, P.y + r * ny, P.z + r * nz); uv.push(u, j / radialSegments);
       }
     }
     for (let j = 1; j <= tubularSegments; j++) for (let i = 1; i <= radialSegments; i++) {
@@ -908,7 +920,9 @@ export function toGelatinMesh(geometry, topology = 'triangle-list') {
   const drStart = Math.max(0, (geometry.drawRange?.start ?? 0) | 0);
   const drRawCount = geometry.drawRange?.count ?? Infinity;
   const drCount = Number.isFinite(drRawCount) ? Math.max(0, drRawCount | 0) : -1;
-  const ver = `${posAttr.version}:${geometry.attributes.normal?.version ?? -1}:${geometry.attributes.uv?.version ?? -1}:${geometry.attributes.color?.version ?? -1}:${geometry.attributes.size?.version ?? -1}:${geometry.index?.version ?? -1}:${drStart}:${drCount}:${topology}`;
+  const rawGroups = Array.isArray(geometry.groups) && geometry.groups.length > 0 ? geometry.groups : null;
+  const groupsKey = rawGroups ? rawGroups.map((g) => `${g.start},${g.count},${g.materialIndex ?? 0}`).join(';') : '';
+  const ver = `${posAttr.version}:${geometry.attributes.normal?.version ?? -1}:${geometry.attributes.uv?.version ?? -1}:${geometry.attributes.uv1?.version ?? geometry.attributes.uv2?.version ?? -1}:${geometry.attributes.color?.version ?? -1}:${geometry.attributes.size?.version ?? -1}:${geometry.index?.version ?? -1}:${drStart}:${drCount}:${groupsKey}:${topology}`;
   if (geometry._g4Cache?.ver === ver) return geometry._g4Cache.mesh;
 
   const vc = posAttr.count;
@@ -987,6 +1001,9 @@ export function toGelatinMesh(geometry, topology = 'triangle-list') {
       indices = closed;
     }
   }
+  const groups = rawGroups
+    ? rawGroups.map((g) => ({ start: g.start, count: g.count, materialIndex: g.materialIndex ?? 0 }))
+    : null;
   const mesh = {
     positions,
     ...(normals ? { normals } : {}),
@@ -997,6 +1014,7 @@ export function toGelatinMesh(geometry, topology = 'triangle-list') {
     ...(sizes ? { sizes } : {}),
     ...(joints ? { joints, weights } : {}),
     ...(morphTargets.length ? { morphTargets } : {}),
+    ...(groups ? { groups } : {}),
     indices,
     topology: outTopology,
   };

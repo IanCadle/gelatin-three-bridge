@@ -74,6 +74,7 @@ export class EffectComposer {
       r._nativePostFx.taa = false;
       r._nativePostFx.smaa = false;
       r._nativePostFx.unrealBloomPass = null;
+      r._nativePostFx.selection = null;
     }
 
     // 1. Collect all native Gelatin post-FX passes first so the single scene render uses them natively!

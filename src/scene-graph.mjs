@@ -393,14 +393,16 @@ export async function loadXformWasm(opts = {}) {
 
 export class Layers {
   constructor() { this.mask = 1; }
-  set(c) { this.mask = (1 << c) | 0; }
-  enable(c) { this.mask |= 1 << c; }
-  enableAll() { this.mask = 0xffffffff | 0; }
-  toggle(c) { this.mask ^= 1 << c; }
-  disable(c) { this.mask &= ~(1 << c); }
+  set(c) { this.mask = (1 << c) >>> 0; }
+  enable(c) { this.mask = (this.mask | (1 << c)) >>> 0; }
+  enableAll() { this.mask = 0xffffffff >>> 0; }
+  toggle(c) { this.mask = (this.mask ^ (1 << c)) >>> 0; }
+  disable(c) { this.mask = (this.mask & ~(1 << c)) >>> 0; }
   disableAll() { this.mask = 0; }
-  test(l) { return (this.mask & l.mask) !== 0; }
-  isEnabled(c) { return (this.mask & (1 << c)) !== 0; }
+  test(l) { return l ? ((this.mask & l.mask) >>> 0) !== 0 : false; }
+  isEnabled(c) { return ((this.mask & (1 << c)) >>> 0) !== 0; }
+  copy(src) { if (src) this.mask = src.mask >>> 0; return this; }
+  clone() { return new Layers().copy(this); }
 }
 
 export class Object3D extends EventDispatcher {
@@ -649,6 +651,7 @@ export class Object3D extends EventDispatcher {
     this.matrixAutoUpdate = src.matrixAutoUpdate; this.matrixWorldAutoUpdate = src.matrixWorldAutoUpdate;
     this.visible = src.visible; this.castShadow = src.castShadow; this.receiveShadow = src.receiveShadow;
     this.frustumCulled = src.frustumCulled; this.renderOrder = src.renderOrder;
+    if (src.layers) this.layers.copy(src.layers);
     this.userData = JSON.parse(JSON.stringify(src.userData ?? {}));
     if (recursive) for (const c of src.children) this.add(c.clone());
     return this;
@@ -1014,6 +1017,12 @@ export class Light extends Object3D {
     this.isLight = true; this.type = 'Light';
     this.color = new Color(color);
     this.intensity = intensity;
+    this.cookie = null;
+    this.cookieIntensity = 1;
+    this.cookieSize = null;
+    this.cookieMatrix = null;
+    this.ies = null;
+    this.iesIntensityScale = 1;
   }
   dispose() {}
 }
@@ -1050,6 +1059,7 @@ export class SpotLight extends Light {
     this.position.set(0, 1, 0);
     this.target = new Object3D();
     this.distance = distance; this.angle = angle; this.penumbra = penumbra; this.decay = decay;
+    this.map = null;
     this.shadow = new LightShadow(new PerspectiveCamera(50, 1, 0.5, 500));
   }
 }

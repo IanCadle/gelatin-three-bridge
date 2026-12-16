@@ -30,6 +30,11 @@ const SUBPATH_SYMBOL_MAP = new Map([
   ['plane', '@gelatin/engine/geom'],
   ['torus', '@gelatin/engine/geom'],
   ['tubeSpline', '@gelatin/engine/geom'],
+  ['createSpline', '@gelatin/engine/geom'],
+  ['catmullRomSpline', '@gelatin/engine/geom'],
+  ['cubicBezierSpline', '@gelatin/engine/geom'],
+  ['nurbsSpline', '@gelatin/engine/geom'],
+  ['tubeFromCurve', '@gelatin/engine/geom'],
   ['lathe', '@gelatin/engine/geom'],
   ['extrude2D', '@gelatin/engine/geom'],
   ['raw', '@gelatin/engine/geom'],
@@ -43,12 +48,12 @@ const LOWERABLE_ALIAS_CTORS = new Set([
   'BufferGeometry', 'BufferAttribute', 'Float32BufferAttribute', 'Uint32BufferAttribute', 'Uint16BufferAttribute',
   'BoxGeometry', 'SphereGeometry', 'CylinderGeometry', 'ConeGeometry', 'PlaneGeometry', 'TorusGeometry',
   'OctahedronGeometry', 'DodecahedronGeometry', 'IcosahedronGeometry', 'TubeGeometry', 'LatheGeometry',
-  'ExtrudeGeometry', 'Shape', 'ShapeGeometry', 'CatmullRomCurve3', 'ShapeUtils',
-  'Mesh', 'Group', 'InstancedMesh', 'Points', 'Sprite', 'Line', 'LineSegments', 'LineLoop',
-  'Line2', 'LineSegments2', 'LineGeometry', 'LineSegmentsGeometry', 'Raycaster',
+  'ExtrudeGeometry', 'Shape', 'ShapeGeometry', 'CatmullRomCurve3', 'CubicBezierCurve3', 'NURBSCurve', 'ShapeUtils',
+  'Layers', 'Mesh', 'Group', 'InstancedMesh', 'Points', 'Sprite', 'Line', 'LineSegments', 'LineLoop',
+  'Line2', 'LineSegments2', 'LineGeometry', 'LineSegmentsGeometry', 'Raycaster', 'Reflector', 'TransformControls', 'OutlinePass',
   'MeshStandardMaterial', 'MeshPhysicalMaterial', 'MeshBasicMaterial', 'MeshLambertMaterial', 'MeshPhongMaterial',
   'ShadowMaterial', 'LineBasicMaterial', 'LineMaterial', 'PointsMaterial', 'SpriteMaterial',
-  'DataTexture', 'Data3DTexture', 'DataArrayTexture', 'DepthTexture', 'WebGLMultipleRenderTargets',
+  'DataTexture', 'Data3DTexture', 'DataArrayTexture', 'DepthTexture', 'VideoTexture', 'CanvasTexture', 'ExternalTexture', 'WebGLMultipleRenderTargets',
   'DirectionalLight', 'HemisphereLight', 'AmbientLight', 'PointLight', 'SpotLight', 'RectAreaLight',
   'MathUtils', 'ImageLoader', 'AnimationMixer',
 ]);
@@ -1515,6 +1520,8 @@ export function lowerSceneMath(ctx) {
 
   // Track which variables were lowered as `WebGLRenderer`/`WebGPURenderer` so `renderer.setViewport` knows the viewer var name
   const viewerVarNames = new Set(rendererInfo.keys());
+  const cameraVarNames = new Set(cameraDecls.keys());
+  const defaultViewerVar = rendererInfo.size === 1 ? [...rendererInfo.keys()][0] : 'viewer';
 
   const visit = (node) => {
     // 0. Remove pure Three.js constructor alias statements (`const V = T.Vector3;`, `const { Vector3 } = T;`)
@@ -1728,6 +1735,60 @@ export function lowerSceneMath(ctx) {
         }
       }
 
+      // `camera.layers.{set,enable,disable,toggle,enableAll,disableAll}` -> `viewer.setCameraLayerMask(...)`
+      // and standalone `layers.{set,enable,disable,toggle,enableAll,disableAll,test,isEnabled}` bitmask ops
+      if (
+        (method === 'set' || method === 'enable' || method === 'disable' || method === 'toggle' || method === 'enableAll' || method === 'disableAll' || method === 'test' || method === 'isEnabled') &&
+        ts.isPropertyAccessExpression(recv) &&
+        recv.name.text === 'layers'
+      ) {
+        const ownerNode = recv.expression;
+        const ownerText = ownerNode.getText(sourceFile);
+        const ownerType = resolveExprThreeType(ownerNode, ts, checker, bindings, localTypes, duckTypedParams, sourceFile);
+        const isCamOwner =
+          ownerType === 'Camera' ||
+          ownerType === 'PerspectiveCamera' ||
+          ownerType === 'OrthographicCamera' ||
+          cameraVarNames.has(ownerText) ||
+          /^cam(?:era)?$/i.test(ownerText);
+        if (isCamOwner && method !== 'test' && method !== 'isEnabled') {
+          const chArg = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes, duckTypedParams) : '0';
+          let maskExpr = null;
+          if (method === 'set') maskExpr = `((1 << (${chArg})) >>> 0)`;
+          else if (method === 'enable') maskExpr = `(((${ownerText}.layerMask ?? 1) | (1 << (${chArg}))) >>> 0)`;
+          else if (method === 'disable') maskExpr = `(((${ownerText}.layerMask ?? 1) & ~(1 << (${chArg}))) >>> 0)`;
+          else if (method === 'toggle') maskExpr = `(((${ownerText}.layerMask ?? 1) ^ (1 << (${chArg}))) >>> 0)`;
+          else if (method === 'enableAll') maskExpr = `0xffffffff`;
+          else if (method === 'disableAll') maskExpr = `0`;
+          if (maskExpr) {
+            const rep = `(${ownerText}.layerMask = ${maskExpr}, ${defaultViewerVar}?.setCameraLayerMask?.(${ownerText}.layerMask))`;
+            if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `camera.layers.${method}->setCameraLayerMask`)) {
+              stats.camerasLowered++;
+              return;
+            }
+          }
+        }
+      }
+      if (
+        recvType === 'Layers' &&
+        (method === 'set' || method === 'enable' || method === 'disable' || method === 'toggle' || method === 'enableAll' || method === 'disableAll' || method === 'test' || method === 'isEnabled')
+      ) {
+        const chArg = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes, duckTypedParams) : '0';
+        let rep = null;
+        if (method === 'set') rep = `(${recvText}.mask = (1 << (${chArg})) >>> 0)`;
+        else if (method === 'enable') rep = `(${recvText}.mask = (${recvText}.mask | (1 << (${chArg}))) >>> 0)`;
+        else if (method === 'disable') rep = `(${recvText}.mask = (${recvText}.mask & ~(1 << (${chArg}))) >>> 0)`;
+        else if (method === 'toggle') rep = `(${recvText}.mask = (${recvText}.mask ^ (1 << (${chArg}))) >>> 0)`;
+        else if (method === 'enableAll') rep = `(${recvText}.mask = 0xffffffff)`;
+        else if (method === 'disableAll') rep = `(${recvText}.mask = 0)`;
+        else if (method === 'test' && args[0]) rep = `(((${recvText}.mask & ${args[0].getText(sourceFile)}.mask) >>> 0) !== 0)`;
+        else if (method === 'isEnabled') rep = `(((${recvText}.mask & (1 << (${chArg}))) >>> 0) !== 0)`;
+        if (rep && emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `Layers.${method}`)) {
+          stats.mathOpsLowered++;
+          return;
+        }
+      }
+
       // `Box3` method calls (`setFromObject`, `setFromBufferAttribute`, `setFromArray`)
       if (recvType === 'Box3' && (method === 'setFromObject' || method === 'setFromBufferAttribute' || method === 'setFromArray') && args.length >= 1) {
         addImport(ctx, '@gelatin/engine', 'computeBounds');
@@ -1808,6 +1869,7 @@ export function lowerSceneMath(ctx) {
           if (w3.froxelFog) out.push(`${vExpr}.renderer?.setFroxelFog?.(${w3.froxelFog});`);
           if (w3.autoExposure) out.push(`${vExpr}.renderer?.setAutoExposure?.(${w3.autoExposure});`);
           if (w3.style) out.push(`${vExpr}.renderer?.setStyle?.(${w3.style});`);
+          if (w3.selection) out.push(`${vExpr}.setSelection?.(${w3.selection.ids}, ${w3.selection.opts});`);
           if (w3.preSkin) out.push(`${vExpr}.renderer?.setPreSkin?.(true);`);
           if (w3.hasDecals && sceneMatch?.name) out.push(`if (${sceneMatch.name}.decals?.length) ${vExpr}.renderer?.setDecals?.(${sceneMatch.name}.decals);`);
           if (w3.hasAreaLights && sceneMatch?.name) out.push(`if (${sceneMatch.name}.areaLights?.length) ${vExpr}.renderer?.setAreaLights?.(${sceneMatch.name}.areaLights);`);
@@ -1976,6 +2038,13 @@ export function lowerSceneMath(ctx) {
       if (ctor === 'Box3') {
         const rep = '{ min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] }';
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'Box3->bounds')) {
+          stats.mathOpsLowered++;
+          return;
+        }
+      }
+
+      if (ctor === 'Layers') {
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), '{ mask: 1 }', 'Layers->mask')) {
           stats.mathOpsLowered++;
           return;
         }

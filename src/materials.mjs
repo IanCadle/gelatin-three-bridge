@@ -145,6 +145,8 @@ export class MeshBasicMaterial extends Material {
     this.type = 'MeshBasicMaterial';
     this.color = new Color(0xffffff);
     this.map = null;
+    this.lightMap = null;
+    this.lightMapIntensity = 1;
     this.alphaMap = null;
     this.aoMap = null;
     this.aoMapIntensity = 1;
@@ -153,7 +155,7 @@ export class MeshBasicMaterial extends Material {
     this.fog = true;
     if (params) this.setValues(params);
   }
-  copy(s) { super.copy(s); this.color.copy(s.color); this.map = s.map; this.alphaMap = s.alphaMap; this.aoMap = s.aoMap; this.aoMapIntensity = s.aoMapIntensity; this.envMap = s.envMap; this.wireframe = s.wireframe; this.fog = s.fog; return this; }
+  copy(s) { super.copy(s); this.color.copy(s.color); this.map = s.map; this.lightMap = s.lightMap; this.lightMapIntensity = s.lightMapIntensity; this.alphaMap = s.alphaMap; this.aoMap = s.aoMap; this.aoMapIntensity = s.aoMapIntensity; this.envMap = s.envMap; this.wireframe = s.wireframe; this.fog = s.fog; return this; }
 }
 
 export class MeshStandardMaterial extends Material {
@@ -400,6 +402,24 @@ export function toGelatinTexture(tex) {
     return Object.keys(xf).length ? { texture: tex.sourceTexture, ...xf } : tex.sourceTexture;
   }
   const img = tex.image;
+  // VideoTexture, VideoFrame, HTMLVideoElement, CanvasTexture, and explicit dynamic textures
+  const isVideo = Boolean(tex.isVideoTexture)
+    || (typeof HTMLVideoElement !== 'undefined' && img instanceof HTMLVideoElement)
+    || (typeof VideoFrame !== 'undefined' && img instanceof VideoFrame);
+  const isDynCanvas = Boolean(tex.isCanvasTexture);
+  if (img && (isVideo || isDynCanvas || tex.dynamic)) {
+    return {
+      source: img,
+      bitmap: img,
+      dynamic: true,
+      ...(isVideo ? { isVideoTexture: true, dimension: 'external', autoUpdate: true } : {}),
+      ...(isDynCanvas ? { isCanvasTexture: true, autoUpdate: false } : {}),
+      width: tex.width || img.videoWidth || img.displayWidth || img.codedWidth || img.width || 0,
+      height: tex.height || img.videoHeight || img.displayHeight || img.codedHeight || img.height || 0,
+      flipY: Boolean(tex.flipY),
+      ...xf,
+    };
+  }
   if ((tex.isDataArrayTexture || tex.isData3DTexture) && img?.data && img.width > 0 && img.height > 0) {
     return {
       data: img.data,
@@ -631,6 +651,15 @@ export function toGelatinMaterial(mat) {
   }
   if (mat.normalScale) out.normalStrength = mat.normalScale.x;
   if (mat.aoMapIntensity !== undefined) out.aoStrength = mat.aoMapIntensity;
+  if (mat.lightMap || (mat.lightMapIntensity !== undefined && mat.lightMapIntensity !== 1)) {
+    out.lightmapIntensity = mat.lightMapIntensity ?? 1;
+    if (mat.lightMap?.channel !== undefined && mat.lightMap.channel !== 0) {
+      out.lightmapTexCoord = mat.lightMap.channel;
+    }
+    if (mat.userData?.lightmapReplacesAmbient !== undefined) {
+      out.lightmapReplacesAmbient = Boolean(mat.userData.lightmapReplacesAmbient);
+    }
+  }
   if (mat.clearcoat) { out.clearcoat = mat.clearcoat; out.clearcoatRoughness = mat.clearcoatRoughness ?? 0.08; }
   if (mat.ior !== undefined) out.ior = mat.ior;
   if (isGlass) {
@@ -664,6 +693,7 @@ export function toGelatinMaterial(mat) {
     ['normalMap', 'normalTexture'],
     ['roughnessMap', 'metallicRoughnessTexture'],
     ['aoMap', 'occlusionTexture'],
+    ['lightMap', 'lightmapTexture'],
     ['emissiveMap', 'emissiveTexture'],
     ['transmissionMap', 'transmissionTexture'],
     ['anisotropyMap', 'anisotropyTexture'],
