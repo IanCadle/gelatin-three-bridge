@@ -1884,6 +1884,7 @@ export async function verifyConvertedRepo({
   abbaPacedFrames = 120,
   skipGate4 = false,
   skipGate5 = false,
+  allowPartial = false,
   thresholds = null,
 } = {}) {
   if (!refUrl || !candUrl) throw new Error('Both refUrl and candUrl are required.');
@@ -2006,7 +2007,7 @@ export async function verifyConvertedRepo({
   };
 
   // Gate 4: Interactive Behavioral Replay
-  let gate4 = { pass: true, skipped: true };
+  let gate4 = { pass: null, skipped: true, reason: skipGate4 ? 'skipped by --skip-gate4' : 'interaction trace absent' };
   if (!skipGate4 && refRun.gate4 && candRun.gate4) {
     const rOrb = decodePNG(refRun.gate4.postOrbitPng);
     const cOrb = decodePNG(candRun.gate4.postOrbitPng);
@@ -2043,7 +2044,7 @@ export async function verifyConvertedRepo({
   }
 
   // Gate 5: ABBA Interleaved Honest GPU-Fenced Timing (48-frame batch + 48 single-frame + 120 paced rAF + CPU submit)
-  let gate5 = { pass: true, skipped: true };
+  let gate5 = { pass: null, skipped: true, reason: 'skipped by --skip-gate5' };
   if (!skipGate5) {
     const abbaOpts = {
       width, height, cpu, readyExpr, timeoutMs, seed,
@@ -2073,42 +2074,103 @@ export async function verifyConvertedRepo({
     gate5 = {
       ...gate5,
       bundleMaintainability,
-      pass: Boolean(gate5.pass && bundleMaintainability.pass),
+      pass: gate5.skipped
+        ? (bundleMaintainability.pass ? null : false)
+        : Boolean(gate5.pass && bundleMaintainability.pass),
     };
   }
 
-  const allPass = verifyMode === 'migrate'
-    ? Boolean(gate0?.pass && gate1.pass && gateB?.pass && gate2.pass && gate3.pass && gate4.pass && gate5.pass)
-    : Boolean(gate1.pass && gate2.pass && gate3.pass && gate4.pass && gate5.pass);
+  const gatesObj = verifyMode === 'migrate'
+    ? { gate0, gate1, gateB, gate2, gate3, gate4, gate5 }
+    : { gate1, gate2, gate3, gate4, gate5 };
+  const release = evaluateReleaseVerdict(gatesObj, { verifyMode, allowPartial });
 
   const report = {
-    verdict: allPass ? 'PASS' : 'FAIL',
+    verdict: release.verdict,
+    strict: release.strict,
+    allowPartial: release.allowPartial,
+    skippedGates: release.skippedGates,
+    failedGates: release.failedGates,
+    exitCode: release.exitCode,
     timestamp: new Date().toISOString(),
     refUrl,
     candUrl,
     verifyMode,
     mode,
     oracle: resolvedOracle,
-    gates: verifyMode === 'migrate'
-      ? { gate0, gate1, gateB, gate2, gate3, gate4, gate5 }
-      : { gate1, gate2, gate3, gate4, gate5 },
+    gates: gatesObj,
   };
   const reportPath = path.join(outDir, 'verify-convert-report.json');
   fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
   return { report, reportPath };
 }
 
+/**
+ * Evaluate the strict release verdict across verification gates.
+ * Release verdict NEVER reports `"PASS"` when required gates (`interaction` / Gate 4 or
+ * `timing` / Gate 5) are skipped or absent — it reports `"PARTIAL"` and fails with exit code 1
+ * under strict mode (`allowPartial: false`) unless `--allow-partial` is explicitly requested.
+ */
+export function evaluateReleaseVerdict(gates, { verifyMode = 'drop-in', allowPartial = false } = {}) {
+  const strict = !allowPartial;
+  const g = gates ?? {};
+  const requiredKeys = verifyMode === 'migrate'
+    ? ['gate0', 'gate1', 'gateB', 'gate2', 'gate3', 'gate4', 'gate5']
+    : ['gate1', 'gate2', 'gate3', 'gate4', 'gate5'];
+
+  const skippedGates = [];
+  const failedGates = [];
+
+  const interactionGate = g.gate4 ?? g.interaction;
+  const timingGate = g.gate5 ?? g.timing;
+
+  for (const key of requiredKeys) {
+    const entry = key === 'gate4' ? interactionGate : key === 'gate5' ? timingGate : g[key];
+    const label = key === 'gate4' ? 'interaction' : key === 'gate5' ? 'timing' : key;
+
+    if (!entry) {
+      if (key === 'gate4' || key === 'gate5') skippedGates.push(label);
+      else failedGates.push(label);
+      continue;
+    }
+
+    if (entry.skipped === true) {
+      skippedGates.push(label);
+      // A skipped gate whose executed sub-check explicitly failed (e.g. bundle hygiene) is still a hard FAIL.
+      if (entry.pass === false) failedGates.push(label);
+    } else if (entry.pass !== true) {
+      failedGates.push(label);
+    }
+  }
+
+  let verdict;
+  if (failedGates.length > 0) verdict = 'FAIL';
+  else if (skippedGates.length > 0) verdict = 'PARTIAL';
+  else verdict = 'PASS';
+
+  const exitCode = verdict === 'PASS' || (verdict === 'PARTIAL' && Boolean(allowPartial)) ? 0 : 1;
+  return {
+    verdict,
+    pass: verdict === 'PASS',
+    strict,
+    allowPartial: Boolean(allowPartial),
+    skippedGates,
+    failedGates,
+    exitCode,
+  };
+}
+
 // ============================================================================
 // 6. CLI Entrypoint
 // ============================================================================
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const opts = {
     refUrl: null, candUrl: null, outDir: path.resolve(process.cwd(), 'verify-convert-out'),
     verifyMode: 'drop-in', mode: 'parity-1to1', oracle: null,
     candRepoDir: null, refDistDir: null, maxPasses: null, maxDrawCalls: null,
     width: 1280, height: 720, cpu: false,
-    skipGate4: false, skipGate5: false, abbaFrames: 120, hotkeys: ['KeyW', 'KeyD'], help: false,
+    skipGate4: false, skipGate5: false, allowPartial: false, abbaFrames: 120, hotkeys: ['KeyW', 'KeyD'], help: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -2130,6 +2192,7 @@ function parseCliArgs(argv) {
     else if (a === '--cpu') opts.cpu = true;
     else if (a === '--skip-gate4') opts.skipGate4 = true;
     else if (a === '--skip-gate5') opts.skipGate5 = true;
+    else if (a === '--allow-partial') opts.allowPartial = true;
   }
   return opts;
 }
@@ -2154,8 +2217,9 @@ async function main() {
       `  --hotkeys <csv>          Comma-separated KeyboardEvent.code list for Gate 4 (default: KeyW,KeyD)`,
       `  --abba-frames <n>        Measurement frames per ABBA pass (default: 120)`,
       `  --cpu                    Software WebGPU/WebGL mode`,
-      `  --skip-gate4             Skip interactive behavioral replay`,
-      `  --skip-gate5             Skip ABBA hardware GPU timing pass`,
+      `  --skip-gate4             Skip interactive behavioral replay (marks verdict PARTIAL)`,
+      `  --skip-gate5             Skip ABBA hardware GPU timing pass (marks verdict PARTIAL)`,
+      `  --allow-partial          Exit 0 on PARTIAL verdict when dev runs skip optional gates`,
     ].join('\n'));
     process.exit(opts.help ? 0 : 1);
   }
@@ -2181,11 +2245,12 @@ async function main() {
     abbaMeasureFrames: opts.abbaFrames,
     skipGate4: opts.skipGate4,
     skipGate5: opts.skipGate5,
+    allowPartial: opts.allowPartial,
   });
 
   const g = report.gates;
   const gateCountLabel = report.verifyMode === 'migrate' ? '7-Gate Native' : '5-Gate Conversion';
-  console.log(`\n=== Gelatin ${gateCountLabel} Verification: ${report.verdict} ===`);
+  console.log(`\n=== Gelatin ${gateCountLabel} Verification: ${report.verdict} (strict=${report.strict}${report.skippedGates.length ? `, skipped=${report.skippedGates.join(',')}` : ''}) ===`);
   if (g.gate0) console.log(`  Gate 0 (Native Purity): ${g.gate0.pass ? 'PASS' : 'FAIL'} (staticViolations=${g.gate0.staticViolationCount}, window.THREE=${g.gate0.runtimePurity?.hasWindowThree ?? '?'})`);
   console.log(`  Gate 1 (Provenance):    ${g.gate1.pass ? 'PASS' : 'FAIL'} (backend=${g.gate1.activeBackend}, stockThreeLeaks=${g.gate1.leakedStockThree.length})`);
   if (g.gateB) console.log(`  Gate B (Native Telem):  ${g.gateB.pass ? 'PASS' : 'FAIL'} (backend=${g.gateB.summary.backend}, passes=${g.gateB.summary.passCount ?? '?'}, draws=${g.gateB.summary.totalDrawCalls ?? '?'}, shims=${g.gateB.summary.glslBridge + g.gateB.summary.tslShim})`);
@@ -2194,7 +2259,7 @@ async function main() {
   console.log(`  Gate 4 (Interactive):   ${g.gate4.skipped ? 'SKIPPED' : (g.gate4.pass ? 'PASS' : 'FAIL')}`);
   console.log(`  Gate 5 (ABBA Perf):     ${g.gate5.skipped ? 'SKIPPED' : `${g.gate5.pass ? 'PASS' : 'FAIL'} | batch T=${g.gate5.reference.batchMsPerFrame ?? '?'}ms G=${g.gate5.candidate.batchMsPerFrame ?? '?'}ms (G/T=${g.gate5.speedup.batchRatioGT ?? '?'}x) | CPU T=${g.gate5.reference.cpuSubmitMs ?? '?'}ms G=${g.gate5.candidate.cpuSubmitMs ?? '?'}ms | single T=${g.gate5.reference.singleFrameMs ?? '?'}ms G=${g.gate5.candidate.singleFrameMs ?? '?'}ms | paced FPS T=${g.gate5.reference.pacedRaf?.fps ?? '?'} G=${g.gate5.candidate.pacedRaf?.fps ?? '?'} (>25ms: ${g.gate5.reference.pacedRaf?.intervalsOver25ms ?? '?'}/${g.gate5.candidate.pacedRaf?.intervalsOver25ms ?? '?'})`}`);
   console.log(`  Report saved:           ${reportPath}`);
-  process.exit(report.verdict === 'PASS' ? 0 : 1);
+  process.exit(report.exitCode);
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

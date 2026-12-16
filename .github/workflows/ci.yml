@@ -1,0 +1,49 @@
+name: gelatin-three-bridge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gelatin-three-bridge-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Bridge Test Suite (${{ matrix.os }}, Node 22)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout @gelatin/three-bridge
+        uses: actions/checkout@v4
+        with:
+          path: gelatin-three-bridge
+
+      - name: Checkout sibling @gelatin/engine
+        uses: actions/checkout@v4
+        with:
+          repository: IanCadle/Gelatin
+          token: ${{ secrets.GELATIN_READ_TOKEN || github.token }}
+          path: Gelatin
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        working-directory: gelatin-three-bridge
+        run: npm install --no-audit --no-fund
+
+      - name: Run full bridge, CLI, and migrator test suite
+        working-directory: gelatin-three-bridge
+        shell: bash
+        run: node --test test/*.test.mjs cli/verify-metrics.test.mjs test/migrate/*.test.mjs
