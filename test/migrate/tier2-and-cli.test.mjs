@@ -1121,7 +1121,7 @@ test('35. Wave M4-Feedback-Ship: migrateThreeRepo flags CubeCamera PMREM bakes c
   assert.ok(res.ir.framePassDag.some((n) => n.id.startsWith('cube_pmrem_')));
 });
 
-test('36. Wave A1 P1: tier2-rt-readback auto-lowers single-attachment RTs -> renderToTexture, readbacks -> createReadbackRing, and test harnesses -> renderSoftware while honestly escalating MRT count>1', async () => {
+test('36. Wave A1 P1 + Wave 5: tier2-rt-readback auto-lowers single & 1..8 MRT RTs -> renderToTexture, readbacks -> createReadbackRing, and test harnesses -> renderSoftware while escalating >8 MRT', async () => {
   const res = await migrateThreeRepo(
     {
       repoName: 'rt-readback-app',
@@ -1138,7 +1138,8 @@ test('36. Wave A1 P1: tier2-rt-readback auto-lowers single-attachment RTs -> ren
             await renderer.readRenderTargetPixelsAsync(colorRT, 0, 0, w, h, buf);
             colorRT.dispose();
             const gbuf = new T.WebGLRenderTarget(w, h, { count: 3 });
-            return { colorRT, buf, gbuf };
+            const hugeMrt = new T.WebGLRenderTarget(w, h, { count: 9 });
+            return { colorRT, buf, gbuf, hugeMrt };
           }
         `,
         'test/render.test.js': `
@@ -1158,6 +1159,7 @@ test('36. Wave A1 P1: tier2-rt-readback auto-lowers single-attachment RTs -> ren
   const capOut = res.files.find((f) => f.file === 'src/capture.js').text;
   assert.ok(capOut.includes("format: 'rgba16float', mipmaps: true, gpuTexture: true"), capOut);
   assert.ok(capOut.includes('viewer.renderToTexture(cam,'), capOut);
+  assert.ok(capOut.includes('colorAttachments: Array.from({ length: 3 }'), capOut);
   assert.ok(capOut.includes("from '@gelatin/engine/compute'"), capOut);
   assert.ok(capOut.includes('createReadbackRing'), capOut);
   assert.ok(capOut.includes('Object.assign(colorRT, { width:'), capOut);
@@ -1166,7 +1168,7 @@ test('36. Wave A1 P1: tier2-rt-readback auto-lowers single-attachment RTs -> ren
   const rtWis = res.ir.workItems.filter((w) => w.id.startsWith('MIG-RT-'));
   const rbWis = res.ir.workItems.filter((w) => w.id.startsWith('MIG-RB-'));
   const glWis = res.ir.workItems.filter((w) => w.id.startsWith('MIG-GL-'));
-  assert.equal(rtWis.length, 1, `expected only 3-MRT gbuf to escalate, got ${JSON.stringify(rtWis)}`);
+  assert.equal(rtWis.length, 1, `expected only >8-MRT target to escalate, got ${JSON.stringify(rtWis)}`);
   assert.equal(rbWis.length, 0, `expected readRenderTargetPixelsAsync to auto-lower, got ${JSON.stringify(rbWis)}`);
   assert.equal(glWis.length, 0, `expected test/render.test.js harness to auto-lower, got ${JSON.stringify(glWis)}`);
 });

@@ -8,6 +8,7 @@
 
 import {
   addImport,
+  emitPatch,
   getThreeBindingInfo,
   resolveThreeCtorName,
   collectLocalThreeTypes,
@@ -15,6 +16,7 @@ import {
 } from './tier1-scene-math.mjs';
 
 const RT_2D_CTORS = new Set(['WebGLRenderTarget', 'RenderTarget']);
+const RT_MRT_CTORS = new Set(['WebGLMultipleRenderTargets']);
 const RT_CUBE_CTORS = new Set(['WebGLCubeRenderTarget', 'CubeRenderTarget']);
 const RT_3D_CTORS = new Set(['WebGL3DRenderTarget', 'WebGLArrayRenderTarget']);
 
@@ -190,7 +192,8 @@ export function liftRenderTargetsAndReadbacks(ctx) {
 
   // Collect local option objects (`const half = { type: HalfFloatType, ... }`) & RT variable formats
   const localObjects = new Map();
-  const liftedRtVars = new Map(); // varName -> { format, bpp, isCube }
+  const liftedRtVars = new Map(); // varName -> { format, bpp, isCube, isMrt }
+  const cubeCamVars = new Map();  // varName -> { nearExpr, farExpr, rtExpr }
   const localArrayTypes = new Map(); // varName -> 'Float32Array' | 'Uint8Array' | ...
 
   function preScan(node) {
@@ -222,26 +225,55 @@ export function liftRenderTargetsAndReadbacks(ctx) {
         ?? (node.expression.getText(sf).split('.').pop());
 
       const is2d = RT_2D_CTORS.has(ctor);
+      const isMrt = RT_MRT_CTORS.has(ctor);
       const isCube = RT_CUBE_CTORS.has(ctor);
       const is3d = RT_3D_CTORS.has(ctor);
 
-      if (is2d || isCube || is3d) {
+      if (ctor === 'CubeCamera') {
+        const args = node.arguments ?? [];
+        const nearExpr = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes) : '0.1';
+        const farExpr = args[1] ? lowerMathSubExpr(args[1], ctx, bindings, localTypes) : '1000';
+        const rtExpr = args[2] ? args[2].getText(sf) : '{ width: 256 }';
+        const rep = `{ near: ${nearExpr}, far: ${farExpr}, renderTarget: ${rtExpr}, pos: [0, 0, 0] }`;
+        const start = node.getStart(sf);
+        const end = node.getEnd();
+        emitPatch(ctx, start, end, rep, 'tier2-rt-CubeCamera');
+        ctx.liftedRtSpans.add(spanKey(start, end));
+        stats.liftedRts++;
+        let varName = null;
+        const p = node.parent;
+        if (p && ts.isVariableDeclaration(p) && ts.isIdentifier(p.name)) varName = p.name.text;
+        else if (p && ts.isBinaryExpression(p) && p.right === node && p.operatorToken.kind === ts.SyntaxKind.EqualsToken) varName = p.left.getText(sf);
+        if (varName) cubeCamVars.set(varName, { nearExpr, farExpr, rtExpr });
+        return;
+      }
+
+      if (is2d || isMrt || isCube || is3d) {
         const args = node.arguments ?? [];
         const w = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes) : '256';
         const h = isCube ? w : (args[1] ? lowerMathSubExpr(args[1], ctx, bindings, localTypes) : '256');
-        const optsNode = isCube ? args[1] : args[2];
+        const optsNode = isCube ? args[1] : (isMrt ? args[3] : args[2]);
         const meta = extractOptionsObject(ts, sf, optsNode, localObjects);
+        let explicitMrtCount = meta.mrtCount;
+        let mrtCountExpr = String(meta.mrtCount);
+        if (isMrt) {
+          const nLit = args[2] ? getNumericLiteral(ts, args[2]) : null;
+          explicitMrtCount = nLit !== null ? nLit : 2;
+          mrtCountExpr = args[2] ? lowerMathSubExpr(args[2], ctx, bindings, localTypes) : '2';
+        }
 
         // Also consult Pass-DAG target metadata if present for this line
         const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
         const line = lc.line + 1;
         const dagMatch = fileTargets.find((t) => t.line === line);
-        const mrtCount = Math.max(meta.mrtCount, dagMatch?.mrtCount ?? 1);
+        const mrtCount = Math.max(explicitMrtCount, dagMatch?.mrtCount ?? 1);
+        if (!isMrt && mrtCount > 1) mrtCountExpr = String(mrtCount);
 
-        // Decide: auto-lift OR honestly leave for Tier-3 escalation!
+        // Decide: auto-lift (Wave 5 supports 1..8 MRT attachments AND 6-face cubemaps natively!)
+        // Honestly escalate only >8 MRT targets or unmatched 3D render targets.
         const canAutoLift =
-          (is2d && (mrtCount <= 1 || fileHasSubsystemOwner)) ||
-          (isCube && (fileHasCubeProbe || fileHasSubsystemOwner));
+          ((is2d || isMrt) && (mrtCount <= 8 || fileHasSubsystemOwner)) ||
+          isCube;
 
         if (!canAutoLift) {
           stats.escalatedRts++;
@@ -267,14 +299,16 @@ export function liftRenderTargetsAndReadbacks(ctx) {
             `gpuTexture: true`,
           ];
           if (isCube) fields.push(`dimension: 'cube'`);
-          if (mrtCount > 1) fields.push(`attachments: ${mrtCount}`);
+          if (mrtCount > 1 || isMrt) {
+            fields.push(`colorAttachments: Array.from({ length: ${mrtCountExpr} }, (_, _i) => ({ format: '${gpuFmt}', aov: ['beauty', 'normal', 'albedo', 'depth'][_i] ?? 'beauty' }))`);
+          }
           if (meta.samples && meta.samples !== '0') fields.push(`samples: ${meta.samples}`);
           if (meta.depthBuffer === 'false') fields.push(`depthBuffer: false`);
           if (depthTexExpr) fields.push(`depthTexture: ${depthTexExpr}`);
 
           const start = node.getStart(sf);
           const end = node.getEnd();
-          patches.replace(start, end, `{ ${fields.join(', ')} }`, `tier2-rt-${ctor}`);
+          emitPatch(ctx, start, end, `{ ${fields.join(', ')} }`, `tier2-rt-${ctor}`);
           ctx.liftedRtSpans.add(spanKey(start, end));
           stats.liftedRts++;
 
@@ -292,7 +326,7 @@ export function liftRenderTargetsAndReadbacks(ctx) {
             varName = p.left.getText(sf);
           }
           if (varName) {
-            liftedRtVars.set(varName, { format: gpuFmt, bpp: bytesPerPixelForGpuFormat(gpuFmt), isCube });
+            liftedRtVars.set(varName, { format: gpuFmt, bpp: bytesPerPixelForGpuFormat(gpuFmt), isCube, isMrt: mrtCount > 1 || isMrt });
           }
           return;
         }
@@ -343,12 +377,15 @@ export function liftRenderTargetsAndReadbacks(ctx) {
           const rend = isRenderSceneCall(stmts[i + 1]);
           if (rend && rend.recvText === setRt.recvText && liftedRtVars.has(setRt.rtExpr)) {
             const rt = setRt.rtExpr;
+            const rtMeta = liftedRtVars.get(rt);
             const hasReset = i + 2 < stmts.length && Boolean(isSetRenderTargetCall(stmts[i + 2], true));
             const endStmt = hasReset ? stmts[i + 2] : stmts[i + 1];
             const isAsync = isEnclosingFunctionAsync(ts, s0);
             const awaitPrefix = isAsync ? 'await ' : '';
-            const rep = `${rt}.texture = ${awaitPrefix}viewer.renderToTexture(${rend.camExpr}, { width: ${rt}.width, height: ${rt}.height, format: ${rt}.format, mipmaps: ${rt}.mipmaps, gpuTexture: true });`;
-            patches.replace(s0.getStart(sf), endStmt.getEnd(), rep, 'tier2-rt-renderToTexture');
+            const rep = rtMeta?.isMrt
+              ? `${rt}.textures = (${rt}.texture = ${awaitPrefix}viewer.renderToTexture(${rend.camExpr}, 0, { width: ${rt}.width, height: ${rt}.height, colorAttachments: ${rt}.colorAttachments, depthTexture: ${rt}.depthTexture, gpuTexture: true }))?.textures ?? [];`
+              : `${rt}.texture = ${awaitPrefix}viewer.renderToTexture(${rend.camExpr}, { width: ${rt}.width, height: ${rt}.height, format: ${rt}.format, mipmaps: ${rt}.mipmaps, gpuTexture: true });`;
+            emitPatch(ctx, s0.getStart(sf), endStmt.getEnd(), rep, 'tier2-rt-renderToTexture');
             claimedStmts.add(s0);
             claimedStmts.add(stmts[i + 1]);
             if (hasReset) claimedStmts.add(stmts[i + 2]);
@@ -360,20 +397,56 @@ export function liftRenderTargetsAndReadbacks(ctx) {
       }
     }
 
-    // Lower `rt.setSize(w, h)` and `rt.dispose()` on lifted RTs
+    // Lower `cubeCam.position.set(x, y, z)`, `cubeCam.update(renderer, scene)`, `pmrem.fromCubemap(cube.texture)`,
+    // and `rt.setSize(w, h)` / `rt.dispose()` on lifted RTs
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const method = node.expression.name.text;
-      const recvText = node.expression.expression.getText(sf);
+      const recvNode = node.expression.expression;
+      const recvText = recvNode.getText(sf);
+      if (
+        method === 'set' &&
+        ts.isPropertyAccessExpression(recvNode) &&
+        recvNode.name.text === 'position' &&
+        cubeCamVars.has(recvNode.expression.getText(sf)) &&
+        (node.arguments?.length ?? 0) >= 3
+      ) {
+        const camName = recvNode.expression.getText(sf);
+        const x = lowerMathSubExpr(node.arguments[0], ctx, bindings, localTypes);
+        const y = lowerMathSubExpr(node.arguments[1], ctx, bindings, localTypes);
+        const z = lowerMathSubExpr(node.arguments[2], ctx, bindings, localTypes);
+        emitPatch(ctx, node.getStart(sf), node.getEnd(), `${camName}.pos = [${x}, ${y}, ${z}]`, 'tier2-cubecam-position');
+        stats.liftedRtOps++;
+        return;
+      }
+      if (method === 'update' && cubeCamVars.has(recvText)) {
+        const cc = cubeCamVars.get(recvText);
+        const isAsync = isEnclosingFunctionAsync(ts, node);
+        const awaitPrefix = isAsync ? 'await ' : '';
+        const rep = `${cc.rtExpr}.texture = ${awaitPrefix}viewer.renderToCubemap(${recvText}.pos, 0, { size: ${cc.rtExpr}.width, near: ${recvText}.near, far: ${recvText}.far, pmrem: true })`;
+        emitPatch(ctx, node.getStart(sf), node.getEnd(), rep, 'tier2-cubecam-update');
+        stats.liftedRtPasses++;
+        return;
+      }
+      if (method === 'fromCubemap' && (node.arguments?.length ?? 0) >= 1) {
+        const arg0 = node.arguments[0];
+        const argText = arg0.getText(sf);
+        const baseName = ts.isPropertyAccessExpression(arg0) ? arg0.expression.getText(sf) : argText;
+        if (liftedRtVars.get(baseName)?.isCube) {
+          emitPatch(ctx, node.getStart(sf), node.getEnd(), `${argText} /* PMREM prefiltered by renderToCubemap */`, 'tier2-cubecam-fromCubemap');
+          stats.liftedRtOps++;
+          return;
+        }
+      }
       if (liftedRtVars.has(recvText)) {
         if (method === 'setSize' && (node.arguments?.length ?? 0) >= 2) {
           const w = lowerMathSubExpr(node.arguments[0], ctx, bindings, localTypes);
           const h = lowerMathSubExpr(node.arguments[1], ctx, bindings, localTypes);
-          patches.replace(node.getStart(sf), node.getEnd(), `Object.assign(${recvText}, { width: ${w}, height: ${h} })`, 'tier2-rt-setSize');
+          emitPatch(ctx, node.getStart(sf), node.getEnd(), `Object.assign(${recvText}, { width: ${w}, height: ${h} })`, 'tier2-rt-setSize');
           stats.liftedRtOps++;
           return;
         }
         if (method === 'dispose' && (node.arguments?.length ?? 0) === 0) {
-          patches.replace(node.getStart(sf), node.getEnd(), `${recvText}.texture?.destroy?.()`, 'tier2-rt-dispose');
+          emitPatch(ctx, node.getStart(sf), node.getEnd(), `${recvText}.texture?.destroy?.()`, 'tier2-rt-dispose');
           stats.liftedRtOps++;
           return;
         }

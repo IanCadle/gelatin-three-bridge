@@ -295,12 +295,12 @@ describe('Wave A1 — Drop-in Math, Skinning (Naga 31.0.1) & Sync RT Readback Fi
     }
   });
 
-  it('5. Deferred GPU buffer retirement + pruneUnused stale-cache invalidation + depthTest:false overlay routing prevent destroyed-buffer submits', async () => {
-    // A. Overlay & transparent line/point materials (e.g. ProcThreeTree rig-view bones & contactRing) route to CustomShaderManager
-    assert.equal(isFastPathMaterial(new MeshBasicMaterial({ color: 0x15d5bb, transparent: true, depthTest: false, depthWrite: false })), false);
-    assert.equal(isFastPathMaterial(new LineBasicMaterial({ color: 0xffdf81, transparent: true, depthTest: false, depthWrite: false })), false);
-    assert.equal(isFastPathMaterial(new PointsMaterial({ color: 0xfffae5, transparent: true, depthTest: false, depthWrite: false })), false);
-    assert.equal(isFastPathMaterial(new LineBasicMaterial({ color: 0xffdf81, transparent: true })), false);
+  it('5. Deferred GPU buffer retirement + pruneUnused stale-cache invalidation + Wave 5 native fast-path for depthTest:false / transparent lines & points', async () => {
+    // A. Wave 5 native fast path handles depthTest:false overlays & transparent line/point materials natively!
+    assert.equal(isFastPathMaterial(new MeshBasicMaterial({ color: 0x15d5bb, transparent: true, depthTest: false, depthWrite: false })), true);
+    assert.equal(isFastPathMaterial(new LineBasicMaterial({ color: 0xffdf81, transparent: true, depthTest: false, depthWrite: false })), true);
+    assert.equal(isFastPathMaterial(new PointsMaterial({ color: 0xfffae5, transparent: true, depthTest: false, depthWrite: false })), true);
+    assert.equal(isFastPathMaterial(new LineBasicMaterial({ color: 0xffdf81, transparent: true })), true);
     assert.equal(isFastPathMaterial(new MeshStandardMaterial({ color: 0xffffff })), true);
 
     // B. Deferred buffer retirement via queue.onSubmittedWorkDone() & pruneUnused() cache invalidation

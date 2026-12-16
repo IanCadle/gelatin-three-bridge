@@ -875,12 +875,40 @@ export class RoundedBoxGeometry extends BoxGeometry {
 
 /** Convert a Three.js BufferGeometry into a Gelatin mesh descriptor (cached until attribute versions change). */
 export function toGelatinMesh(geometry, topology = 'triangle-list') {
-  const posAttr = geometry?.attributes?.position;
+  if (!geometry?.attributes) return null;
+  // Support LineSegmentsGeometry / LineGeometry (`instanceStart`/`instanceEnd`) cleanly on Gelatin's RibbonLineDrawer!
+  if (geometry.attributes.instanceStart && geometry.attributes.instanceEnd) {
+    const aStart = geometry.attributes.instanceStart;
+    const aEnd = geometry.attributes.instanceEnd;
+    const segCount = Math.min(aStart.count, aEnd.count);
+    if (segCount <= 0) return null;
+    const positions = new Float32Array(segCount * 6);
+    for (let i = 0; i < segCount; i++) {
+      const o = i * 6;
+      positions[o] = aStart.getX(i); positions[o + 1] = aStart.getY(i); positions[o + 2] = aStart.getZ(i);
+      positions[o + 3] = aEnd.getX(i); positions[o + 4] = aEnd.getY(i); positions[o + 5] = aEnd.getZ(i);
+    }
+    let colors = null;
+    const cStart = geometry.attributes.instanceColorStart;
+    const cEnd = geometry.attributes.instanceColorEnd;
+    if (cStart && cEnd) {
+      colors = new Float32Array(segCount * 8);
+      for (let i = 0; i < segCount; i++) {
+        const o = i * 8;
+        colors[o] = cStart.getX(i); colors[o + 1] = cStart.getY(i); colors[o + 2] = cStart.getZ(i); colors[o + 3] = 1;
+        colors[o + 4] = cEnd.getX(i); colors[o + 5] = cEnd.getY(i); colors[o + 6] = cEnd.getZ(i); colors[o + 7] = 1;
+      }
+    }
+    const indices = new Uint32Array(segCount * 2);
+    for (let i = 0; i < segCount * 2; i++) indices[i] = i;
+    return { positions, ...(colors ? { colors } : {}), indices, topology: 'line-list' };
+  }
+  const posAttr = geometry.attributes.position;
   if (!posAttr || posAttr.count === 0) return null;
   const drStart = Math.max(0, (geometry.drawRange?.start ?? 0) | 0);
   const drRawCount = geometry.drawRange?.count ?? Infinity;
   const drCount = Number.isFinite(drRawCount) ? Math.max(0, drRawCount | 0) : -1;
-  const ver = `${posAttr.version}:${geometry.attributes.normal?.version ?? -1}:${geometry.attributes.uv?.version ?? -1}:${geometry.index?.version ?? -1}:${drStart}:${drCount}:${topology}`;
+  const ver = `${posAttr.version}:${geometry.attributes.normal?.version ?? -1}:${geometry.attributes.uv?.version ?? -1}:${geometry.attributes.color?.version ?? -1}:${geometry.attributes.size?.version ?? -1}:${geometry.index?.version ?? -1}:${drStart}:${drCount}:${topology}`;
   if (geometry._g4Cache?.ver === ver) return geometry._g4Cache.mesh;
 
   const vc = posAttr.count;
@@ -903,6 +931,7 @@ export function toGelatinMesh(geometry, topology = 'triangle-list') {
   const uvs = toF32(geometry.attributes.uv, 2);
   const uvs1 = toF32(geometry.attributes.uv1 ?? geometry.attributes.uv2, 2);
   const tangents = toF32(geometry.attributes.tangent, 4);
+  const sizes = toF32(geometry.attributes.size, 1);
   let colors = null;
   if (geometry.attributes.color) {
     const ca = geometry.attributes.color;
@@ -948,6 +977,16 @@ export function toGelatinMesh(geometry, topology = 'triangle-list') {
       morphTargets.push({ positions: dp, ...(dn ? { normals: dn } : {}) });
     }
   }
+  let outTopology = topology;
+  if (topology === 'line-loop') {
+    outTopology = 'line-strip';
+    if (indices.length >= 2 && indices[indices.length - 1] !== indices[0]) {
+      const closed = new Uint32Array(indices.length + 1);
+      closed.set(indices, 0);
+      closed[indices.length] = indices[0];
+      indices = closed;
+    }
+  }
   const mesh = {
     positions,
     ...(normals ? { normals } : {}),
@@ -955,10 +994,11 @@ export function toGelatinMesh(geometry, topology = 'triangle-list') {
     ...(uvs1 ? { uvs1 } : {}),
     ...(colors ? { colors } : {}),
     ...(tangents ? { tangents } : {}),
+    ...(sizes ? { sizes } : {}),
     ...(joints ? { joints, weights } : {}),
     ...(morphTargets.length ? { morphTargets } : {}),
     indices,
-    topology,
+    topology: outTopology,
   };
   geometry._g4Cache = { ver, mesh };
   return mesh;

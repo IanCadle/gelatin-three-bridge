@@ -53,7 +53,7 @@ const PMNDRS_EFFECT_CTORS = new Set([
   'OutlinePass',
 ]);
 
-const LINE_CTORS = new Set(['Line2', 'LineSegments2', 'Line', 'LineSegments']);
+const LINE_CTORS = new Set(['Line2', 'LineSegments2', 'Line', 'LineSegments', 'LineLoop']);
 const LINE_GEOM_CTORS = new Set(['LineGeometry', 'LineSegmentsGeometry']);
 const CSS_RENDERER_CTORS = new Set(['CSS2DRenderer', 'CSS3DRenderer']);
 const CSS_OBJECT_CTORS = new Set(['CSS2DObject', 'CSS3DObject']);
@@ -310,10 +310,10 @@ export function lowerEcosystem(ctx) {
   let hasSkinnedLoopOrCrowd = false;
   let hasRectAreaLight = false;
   let hasDecalProjector = false;
-  const lineGeomBuilders = new Map(); // varName -> { newNode, positionsExpr, removeStmts }
+  const lineGeomBuilders = new Map(); // varName -> { newNode, positionsExpr, colorsExpr, removeStmts }
   const lineVars = new Set();
   const pointsVars = new Set();
-  const spriteVars = new Set();
+  const spriteVars = new Map(); // varName -> { posExpr, scaleExpr, centerExpr, removeStmts }
   const audioListenerVars = new Set();
   const positionalAudioVars = new Map(); // varName -> { newNode, listenerExpr, opts, bufferExpr, loopExpr, gainExpr, playStmt, removeStmts }
   const cssObjVars = new Map();          // varName -> { newNode, elExpr, posExpr, removeStmts }
@@ -461,13 +461,13 @@ export function lowerEcosystem(ctx) {
       } else if (threeCtor === 'SkinnedMesh' || threeCtor === 'InstancedSkinnedMesh') {
         skinnedMeshVars.set(vName, { ctor: threeCtor, newNode: newExpr, skeletonExpr: null, removeStmts: [] });
       } else if (threeCtor && LINE_GEOM_CTORS.has(threeCtor)) {
-        lineGeomBuilders.set(vName, { newNode: newExpr, positionsExpr: null, removeStmts: [] });
+        lineGeomBuilders.set(vName, { newNode: newExpr, positionsExpr: null, colorsExpr: null, removeStmts: [] });
       } else if (threeCtor && LINE_CTORS.has(threeCtor)) {
         lineVars.add(vName);
       } else if (threeCtor === 'Points') {
         pointsVars.add(vName);
       } else if (threeCtor === 'Sprite') {
-        spriteVars.add(vName);
+        spriteVars.set(vName, { posExpr: null, scaleExpr: null, centerExpr: null, removeStmts: [] });
       } else if (threeCtor === 'AudioListener') {
         audioListenerVars.add(vName);
       } else if (threeCtor === 'PositionalAudio' || threeCtor === 'Audio') {
@@ -575,11 +575,36 @@ export function lowerEcosystem(ctx) {
         sm.removeStmts.push(node);
       }
 
-      // `lineGeom.setPositions(pts)`
-      if (ts.isIdentifier(recv) && lineGeomBuilders.has(recv.text) && method === 'setPositions' && args[0]) {
+      // `lineGeom.setPositions(pts)` / `lineGeom.setColors(cols)`
+      if (ts.isIdentifier(recv) && lineGeomBuilders.has(recv.text)) {
         const lg = lineGeomBuilders.get(recv.text);
-        lg.positionsExpr = args[0].getText(sourceFile);
-        lg.removeStmts.push(node);
+        if (method === 'setPositions' && args[0]) {
+          lg.positionsExpr = args[0].getText(sourceFile);
+          lg.removeStmts.push(node);
+        } else if (method === 'setColors' && args[0]) {
+          lg.colorsExpr = args[0].getText(sourceFile);
+          lg.removeStmts.push(node);
+        }
+      }
+
+      // `sprite.position.set(x,y,z)` / `sprite.scale.set(x,y,z)` / `sprite.center.set(u,v)`
+      if (
+        ts.isPropertyAccessExpression(recv) &&
+        ts.isIdentifier(recv.expression) &&
+        spriteVars.has(recv.expression.text) &&
+        method === 'set'
+      ) {
+        const sp = spriteVars.get(recv.expression.text);
+        if (recv.name.text === 'position' && args.length >= 3) {
+          sp.posExpr = `[${args[0].getText(sourceFile)}, ${args[1].getText(sourceFile)}, ${args[2].getText(sourceFile)}]`;
+          sp.removeStmts.push(node);
+        } else if (recv.name.text === 'scale' && args.length >= 2) {
+          sp.scaleExpr = `[${args[0].getText(sourceFile)}, ${args[1].getText(sourceFile)}]`;
+          sp.removeStmts.push(node);
+        } else if (recv.name.text === 'center' && args.length >= 2) {
+          sp.centerExpr = `[${args[0].getText(sourceFile)}, ${args[1].getText(sourceFile)}]`;
+          sp.removeStmts.push(node);
+        }
       }
 
       // `line.computeLineDistances()`
@@ -673,6 +698,7 @@ export function lowerEcosystem(ctx) {
   for (const c of pmndrsComposers.values()) for (const s of c.removeStmts) removeStmtSet.add(s);
   for (const sm of skinnedMeshVars.values()) for (const s of sm.removeStmts) removeStmtSet.add(s);
   for (const l of lineGeomBuilders.values()) for (const s of l.removeStmts) removeStmtSet.add(s);
+  for (const sp of spriteVars.values()) for (const s of sp.removeStmts) removeStmtSet.add(s);
   for (const a of positionalAudioVars.values()) for (const s of a.removeStmts) removeStmtSet.add(s);
   for (const co of cssObjVars.values()) for (const s of co.removeStmts) removeStmtSet.add(s);
   for (const tv of troikaVars.values()) for (const s of tv.removeStmts) removeStmtSet.add(s);
@@ -711,30 +737,59 @@ export function lowerEcosystem(ctx) {
 
   let audioEmitterCounter = 0;
 
+  const mapEcoBlending = (blNode) => {
+    if (!blNode) return null;
+    const t = blNode.getText(sourceFile);
+    if (/AdditiveBlending/.test(t)) return `'additive'`;
+    if (/MultiplyBlending/.test(t)) return `'multiply'`;
+    if (/SubtractiveBlending/.test(t)) return `'subtractive'`;
+    if (/NormalBlending/.test(t)) return `'normal'`;
+    return null;
+  };
+
   const lowerPointsMaterialNode = (matNode) => {
     const opt = matNode.arguments?.[0];
-    const fields = [`preset: 'dust'`];
+    const fields = [];
     const col = getObjProp(ts, opt, 'color', sourceFile);
     const sz = getObjProp(ts, opt, 'size', sourceFile);
+    const szAtt = getObjProp(ts, opt, 'sizeAttenuation', sourceFile);
     const op = getObjProp(ts, opt, 'opacity', sourceFile);
+    const map = getObjProp(ts, opt, 'map', sourceFile);
     const bl = getObjProp(ts, opt, 'blending', sourceFile);
-    if (col) fields.push(`colorStart: ${lowerColorExpression(col, ctx, bindings, localTypes)}`);
+    const dt = getObjProp(ts, opt, 'depthTest', sourceFile);
+    const dw = getObjProp(ts, opt, 'depthWrite', sourceFile);
+    if (col) fields.push(`color: ${lowerColorExpression(col, ctx, bindings, localTypes)}`);
     if (sz) fields.push(`size: ${sz.getText(sourceFile)}`);
+    if (szAtt) fields.push(`sizeAttenuation: ${szAtt.getText(sourceFile)}`);
     if (op) fields.push(`opacity: ${op.getText(sourceFile)}`);
-    if (bl && /AdditiveBlending/.test(bl.getText(sourceFile))) fields.push(`blend: 'additive'`);
-    else fields.push(`blend: 'alpha'`);
+    if (map) fields.push(`texture: ${map.getText(sourceFile)}`);
+    const bm = mapEcoBlending(bl);
+    if (bm) fields.push(`blending: ${bm}`);
+    if (dt) fields.push(`depthTest: ${dt.getText(sourceFile)}`);
+    if (dw) fields.push(`depthWrite: ${dw.getText(sourceFile)}`);
     return `{ ${fields.join(', ')} }`;
   };
 
   const lowerSpriteMaterialNode = (matNode) => {
     const opt = matNode.arguments?.[0];
-    const fields = [`unlit: true`, `doubleSided: true`, `alphaMode: 'BLEND'`];
+    const fields = [];
     const col = getObjProp(ts, opt, 'color', sourceFile);
     const map = getObjProp(ts, opt, 'map', sourceFile);
     const op = getObjProp(ts, opt, 'opacity', sourceFile);
+    const rot = getObjProp(ts, opt, 'rotation', sourceFile);
+    const szAtt = getObjProp(ts, opt, 'sizeAttenuation', sourceFile);
+    const bl = getObjProp(ts, opt, 'blending', sourceFile);
+    const dt = getObjProp(ts, opt, 'depthTest', sourceFile);
+    const dw = getObjProp(ts, opt, 'depthWrite', sourceFile);
     if (col) fields.push(`color: ${lowerColorExpression(col, ctx, bindings, localTypes)}`);
-    if (map) fields.push(`baseColorTexture: ${map.getText(sourceFile)}`);
+    if (map) fields.push(`texture: ${map.getText(sourceFile)}`);
     if (op) fields.push(`opacity: ${op.getText(sourceFile)}`);
+    if (rot) fields.push(`rotation: ${rot.getText(sourceFile)}`);
+    if (szAtt) fields.push(`sizeAttenuation: ${szAtt.getText(sourceFile)}`);
+    const bm = mapEcoBlending(bl);
+    if (bm) fields.push(`blending: ${bm}`);
+    if (dt) fields.push(`depthTest: ${dt.getText(sourceFile)}`);
+    if (dw) fields.push(`depthWrite: ${dw.getText(sourceFile)}`);
     return `{ ${fields.join(', ')} }`;
   };
 
@@ -743,10 +798,25 @@ export function lowerEcosystem(ctx) {
     const fields = [];
     const col = getObjProp(ts, opt, 'color', sourceFile);
     const lw = getObjProp(ts, opt, 'linewidth', sourceFile);
+    const wu = getObjProp(ts, opt, 'worldUnits', sourceFile);
+    const vc = getObjProp(ts, opt, 'vertexColors', sourceFile);
+    const ds = getObjProp(ts, opt, 'dashSize', sourceFile);
+    const gs = getObjProp(ts, opt, 'gapSize', sourceFile);
     const op = getObjProp(ts, opt, 'opacity', sourceFile);
+    const bl = getObjProp(ts, opt, 'blending', sourceFile);
+    const dt = getObjProp(ts, opt, 'depthTest', sourceFile);
+    const dw = getObjProp(ts, opt, 'depthWrite', sourceFile);
     if (col) fields.push(`color: ${lowerColorExpression(col, ctx, bindings, localTypes)}`);
     if (lw) fields.push(`width: ${lw.getText(sourceFile)}`);
+    if (wu) fields.push(`worldUnits: ${wu.getText(sourceFile)}`);
+    if (vc) fields.push(`vertexColors: ${vc.getText(sourceFile)}`);
+    if (ds) fields.push(`dashSize: ${ds.getText(sourceFile)}`);
+    if (gs) fields.push(`gapSize: ${gs.getText(sourceFile)}`);
     if (op) fields.push(`opacity: ${op.getText(sourceFile)}`);
+    const bm = mapEcoBlending(bl);
+    if (bm) fields.push(`blending: ${bm}`);
+    if (dt) fields.push(`depthTest: ${dt.getText(sourceFile)}`);
+    if (dw) fields.push(`depthWrite: ${dw.getText(sourceFile)}`);
     return `{ ${fields.join(', ')} }`;
   };
 
@@ -942,7 +1012,12 @@ export function lowerEcosystem(ctx) {
             return;
           }
         } else if (spriteVars.has(argName)) {
-          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `${recvText}.add('${argName}', ${argName}.mesh, ${argName}.material)`, 'ecosystem:scene.add(Sprite)')) {
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `viewer.addSprite('${argName}', { ...(${argName}.options ?? ${argName}) })`, 'ecosystem:scene.add(Sprite)->addSprite')) {
+            stats.primitivesLowered++;
+            return;
+          }
+        } else if (pointsVars.has(argName)) {
+          if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `viewer.drawPoints({ id: '${argName}', positions: ${argName}.positions, colors: ${argName}.colors, sizes: ${argName}.sizes, ...(${argName}.options ?? {}) })`, 'ecosystem:scene.add(Points)->drawPoints')) {
             stats.primitivesLowered++;
             return;
           }
@@ -1094,50 +1169,65 @@ export function lowerEcosystem(ctx) {
         }
       }
 
-      // 3. `PointsMaterial` / `Points`
+      // 3. `PointsMaterial` / `Points` -> native Wave 5 `viewer.drawPoints(...)`
       if (threeCtor === 'PointsMaterial') {
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), lowerPointsMaterialNode(node), 'ecosystem:PointsMaterial->particleOpts')) {
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), lowerPointsMaterialNode(node), 'ecosystem:PointsMaterial->drawPointsOpts')) {
           stats.primitivesLowered++;
           return;
         }
       }
       if (threeCtor === 'Points') {
-        addImport(ctx, '@gelatin/engine/fx', 'createParticleSystem');
         const gText = lowerInlineGeomArg(args[0], 'null');
         const mText = args[1] && ts.isNewExpression(args[1]) && resolveThreeCtorName(args[1].expression, ts, checker, bindings) === 'PointsMaterial'
           ? lowerPointsMaterialNode(args[1])
           : (args[1]?.getText(sourceFile) ?? '{}');
-        const rep = `{ kind: 'particles', geometry: ${gText}, options: ${mText}, attach: (viewer, id = 'particles') => createParticleSystem(viewer, { id, preset: 'dust', count: Math.max(1, ((${gText})?.positions?.length ?? 300) / 3), ...(${mText}) }) }`;
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:Points->createParticleSystem')) {
+        const rep = `{ kind: 'points', positions: (${gText})?.positions ?? (${gText}), colors: (${gText})?.colors, sizes: (${gText})?.sizes, options: ${mText}, attach: (viewer, id = 'points') => viewer.drawPoints({ id, positions: (${gText})?.positions ?? (${gText}), colors: (${gText})?.colors, sizes: (${gText})?.sizes, ...(${mText}) }) }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:Points->drawPoints')) {
           stats.primitivesLowered++;
           return;
         }
       }
 
-      // 4. `SpriteMaterial` / `Sprite`
+      // 4. `SpriteMaterial` / `Sprite` -> native Wave 5 `viewer.addSprite(...)`
       if (threeCtor === 'SpriteMaterial') {
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), lowerSpriteMaterialNode(node), 'ecosystem:SpriteMaterial->billboardMat')) {
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), lowerSpriteMaterialNode(node), 'ecosystem:SpriteMaterial->addSpriteOpts')) {
           stats.primitivesLowered++;
           return;
         }
       }
       if (threeCtor === 'Sprite') {
-        addImport(ctx, '@gelatin/engine', 'plane');
         const mText = args[0] && ts.isNewExpression(args[0]) && resolveThreeCtorName(args[0].expression, ts, checker, bindings) === 'SpriteMaterial'
           ? lowerSpriteMaterialNode(args[0])
-          : (args[0]?.getText(sourceFile) ?? `{ unlit: true, doubleSided: true, alphaMode: 'BLEND' }`);
-        const rep = `{ mesh: plane(1, 1), material: ${mText}, billboard: true }`;
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:Sprite->billboard')) {
+          : (args[0]?.getText(sourceFile) ?? `{}`);
+        let spMeta = null;
+        if (ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
+          spMeta = spriteVars.get(node.parent.name.text) ?? null;
+        }
+        const extra = [];
+        if (spMeta?.posExpr) extra.push(`pos: ${spMeta.posExpr}`);
+        if (spMeta?.scaleExpr) extra.push(`scale: ${spMeta.scaleExpr}`);
+        if (spMeta?.centerExpr) extra.push(`center: ${spMeta.centerExpr}`);
+        const extraStr = extra.length ? `, ${extra.join(', ')}` : '';
+        const mergedOpts = extra.length ? `{ ...(${mText})${extraStr} }` : mText;
+        const rep = `{ kind: 'sprite', options: ${mergedOpts}, attach: (viewer, id = 'sprite') => viewer.addSprite(id, ${mergedOpts}) }`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'ecosystem:Sprite->addSprite')) {
           stats.primitivesLowered++;
           return;
         }
       }
 
-      // 5. `LineGeometry` / `LineSegmentsGeometry` / `LineMaterial` / `Line2` / `LineSegments2` / `Line` / `LineSegments`
+      // 5. `LineGeometry` / `LineSegmentsGeometry` / `LineMaterial` / `Line2` / `LineSegments2` / `Line` / `LineSegments` / `LineLoop`
       if (threeCtor && LINE_GEOM_CTORS.has(threeCtor)) {
         let posExpr = '[]';
-        for (const lg of lineGeomBuilders.values()) if (lg.newNode === node && lg.positionsExpr) posExpr = lg.positionsExpr;
-        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), posExpr, `ecosystem:${threeCtor}->points`)) {
+        let colExpr = null;
+        for (const lg of lineGeomBuilders.values()) {
+          if (lg.newNode === node) {
+            if (lg.positionsExpr) posExpr = lg.positionsExpr;
+            if (lg.colorsExpr) colExpr = lg.colorsExpr;
+          }
+        }
+        const rep = colExpr ? `{ positions: ${posExpr}, colors: ${colExpr} }` : posExpr;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `ecosystem:${threeCtor}->points`)) {
           stats.primitivesLowered++;
           return;
         }
@@ -1154,7 +1244,9 @@ export function lowerEcosystem(ctx) {
           ? lowerLineMaterialNode(args[1])
           : (args[1]?.getText(sourceFile) ?? '{}');
         const isPairs = threeCtor === 'LineSegments' || threeCtor === 'LineSegments2';
-        const rep = `{ kind: 'lines', points: (${gText})?.positions ?? (${gText}), material: ${mText}, pairs: ${isPairs}, draw: (viewer, id = 'lines') => viewer.drawLines(id, (${gText})?.positions ?? (${gText}), { color: (${mText})?.color ?? '#ffffff', pairs: ${isPairs} }) }`;
+        const isClosed = threeCtor === 'LineLoop';
+        const closedField = isClosed ? `, closed: true` : '';
+        const rep = `{ kind: 'lines', points: (${gText})?.positions ?? (${gText}), colors: (${gText})?.colors, material: ${mText}, pairs: ${isPairs}${closedField}, draw: (viewer, id = 'lines') => viewer.drawLines(id, (${gText})?.positions ?? (${gText}), { color: '#ffffff', ...(${mText}), colors: (${gText})?.colors, pairs: ${isPairs}${closedField} }) }`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `ecosystem:${threeCtor}->drawLines`)) {
           stats.primitivesLowered++;
           return;

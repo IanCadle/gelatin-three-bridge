@@ -74,6 +74,7 @@ const BUFFER_ATTR_FIELD_MAP = new Map([
   ['uv2', 'uvs1'],
   ['color', 'colors'],
   ['tangent', 'tangents'],
+  ['size', 'sizes'],
   ['attr', 'attributes'],
 ]);
 
@@ -85,8 +86,71 @@ const BUFFER_ATTR_DEFAULT_ITEM_SIZE = new Map([
   ['uv1', 2],
   ['uv2', 2],
   ['tangent', 4],
+  ['size', 1],
   ['attr', 4],
 ]);
+
+function mapThreeBlendPreset(text) {
+  const s = String(text ?? '');
+  if (/AdditiveBlending/.test(s)) return `'additive'`;
+  if (/MultiplyBlending/.test(s)) return `'multiply'`;
+  if (/SubtractiveBlending/.test(s)) return `'subtractive'`;
+  if (/CustomBlending/.test(s)) return `'custom'`;
+  if (/NormalBlending|NoBlending/.test(s)) return `'normal'`;
+  return null;
+}
+
+function mapThreeBlendFactor(text) {
+  const s = String(text ?? '');
+  if (/OneMinusSrcAlphaFactor/.test(s)) return `'one-minus-src-alpha'`;
+  if (/SrcAlphaSaturateFactor/.test(s)) return `'src-alpha-saturated'`;
+  if (/SrcAlphaFactor/.test(s)) return `'src-alpha'`;
+  if (/OneMinusDstAlphaFactor/.test(s)) return `'one-minus-dst-alpha'`;
+  if (/DstAlphaFactor/.test(s)) return `'dst-alpha'`;
+  if (/OneMinusSrcColorFactor/.test(s)) return `'one-minus-src'`;
+  if (/SrcColorFactor/.test(s)) return `'src'`;
+  if (/OneMinusDstColorFactor/.test(s)) return `'one-minus-dst'`;
+  if (/DstColorFactor/.test(s)) return `'dst'`;
+  if (/OneFactor/.test(s)) return `'one'`;
+  if (/ZeroFactor/.test(s)) return `'zero'`;
+  return null;
+}
+
+function mapThreeBlendOp(text) {
+  const s = String(text ?? '');
+  if (/ReverseSubtractEquation/.test(s)) return `'reverse-subtract'`;
+  if (/SubtractEquation/.test(s)) return `'subtract'`;
+  if (/MinEquation/.test(s)) return `'min'`;
+  if (/MaxEquation/.test(s)) return `'max'`;
+  if (/AddEquation/.test(s)) return `'add'`;
+  return null;
+}
+
+function mapThreeStencilCompare(text) {
+  const s = String(text ?? '');
+  if (/NeverStencilFunc/.test(s)) return `'never'`;
+  if (/LessEqualStencilFunc/.test(s)) return `'less-equal'`;
+  if (/LessStencilFunc/.test(s)) return `'less'`;
+  if (/GreaterEqualStencilFunc/.test(s)) return `'greater-equal'`;
+  if (/GreaterStencilFunc/.test(s)) return `'greater'`;
+  if (/NotEqualStencilFunc/.test(s)) return `'not-equal'`;
+  if (/EqualStencilFunc/.test(s)) return `'equal'`;
+  if (/AlwaysStencilFunc/.test(s)) return `'always'`;
+  return null;
+}
+
+function mapThreeStencilOp(text) {
+  const s = String(text ?? '');
+  if (/IncrementWrapStencilOp/.test(s)) return `'increment-wrap'`;
+  if (/DecrementWrapStencilOp/.test(s)) return `'decrement-wrap'`;
+  if (/IncrementStencilOp/.test(s)) return `'increment-clamp'`;
+  if (/DecrementStencilOp/.test(s)) return `'decrement-clamp'`;
+  if (/ReplaceStencilOp/.test(s)) return `'replace'`;
+  if (/ZeroStencilOp/.test(s)) return `'zero'`;
+  if (/InvertStencilOp/.test(s)) return `'invert'`;
+  if (/KeepStencilOp/.test(s)) return `'keep'`;
+  return null;
+}
 
 const BUFFER_ATTR_CTORS = new Set([
   'BufferAttribute',
@@ -255,6 +319,9 @@ export function lowerMaterialExpression(node, ctx, bindings, localTypes = null) 
   let hasAlphaTest = false;
   let hasTransmission = false;
   let isTransparent = false;
+  const customBlend = { src: null, dst: null, eq: null, srcA: null, dstA: null, eqA: null };
+  const stencilParts = { write: null, writeMask: null, readMask: null, ref: null, compare: null, failOp: null, depthFailOp: null, passOp: null };
+  let hasStencil = false;
 
   const arg0 = node.arguments?.[0];
   if (arg0 && ts.isObjectLiteralExpression(arg0)) {
@@ -294,6 +361,51 @@ export function lowerMaterialExpression(node, ctx, bindings, localTypes = null) 
         pushProp('normalStrength', valText);
       } else if (key === 'aoMapIntensity') {
         pushProp('aoStrength', valText);
+      } else if (key === 'wireframeLinewidth') {
+        pushProp('wireframeWidth', valText);
+      } else if (key === 'clippingPlanes') {
+        pushProp('clipPlanes', lowerMathSubExpr(valNode, ctx, bindings, localTypes));
+      } else if (key === 'blending') {
+        const preset = mapThreeBlendPreset(valText);
+        if (preset) pushProp('blending', preset);
+      } else if (key === 'blendSrc') {
+        customBlend.src = mapThreeBlendFactor(valText);
+      } else if (key === 'blendDst') {
+        customBlend.dst = mapThreeBlendFactor(valText);
+      } else if (key === 'blendEquation') {
+        customBlend.eq = mapThreeBlendOp(valText);
+      } else if (key === 'blendSrcAlpha') {
+        customBlend.srcA = mapThreeBlendFactor(valText);
+      } else if (key === 'blendDstAlpha') {
+        customBlend.dstA = mapThreeBlendFactor(valText);
+      } else if (key === 'blendEquationAlpha') {
+        customBlend.eqA = mapThreeBlendOp(valText);
+      } else if (key === 'stencilWrite') {
+        hasStencil = true;
+        stencilParts.write = valText;
+      } else if (key === 'stencilWriteMask') {
+        hasStencil = true;
+        stencilParts.writeMask = valText;
+      } else if (key === 'stencilFuncMask') {
+        hasStencil = true;
+        stencilParts.readMask = valText;
+      } else if (key === 'stencilRef') {
+        hasStencil = true;
+        stencilParts.ref = valText;
+      } else if (key === 'stencilFunc') {
+        hasStencil = true;
+        stencilParts.compare = mapThreeStencilCompare(valText) ?? `'always'`;
+      } else if (key === 'stencilFail') {
+        hasStencil = true;
+        stencilParts.failOp = mapThreeStencilOp(valText) ?? `'keep'`;
+      } else if (key === 'stencilZFail') {
+        hasStencil = true;
+        stencilParts.depthFailOp = mapThreeStencilOp(valText) ?? `'keep'`;
+      } else if (key === 'stencilZPass') {
+        hasStencil = true;
+        stencilParts.passOp = mapThreeStencilOp(valText) ?? `'keep'`;
+      } else if (key === 'linewidth') {
+        pushProp('lineWidth', valText);
       } else if (THREE_TEXTURE_PROP_MAP.has(key)) {
         pushProp(THREE_TEXTURE_PROP_MAP.get(key), valText);
       } else if (
@@ -301,11 +413,42 @@ export function lowerMaterialExpression(node, ctx, bindings, localTypes = null) 
         key === 'clearcoat' || key === 'clearcoatRoughness' || key === 'ior' ||
         key === 'thickness' || key === 'dispersion' || key === 'emissiveIntensity' ||
         key === 'sheenRoughness' || key === 'iridescence' || key === 'iridescenceThicknessRange' ||
-        key === 'specularFactor' || key === 'anisotropy'
+        key === 'specularFactor' || key === 'anisotropy' ||
+        key === 'depthTest' || key === 'depthWrite' || key === 'colorWrite' ||
+        key === 'polygonOffset' || key === 'polygonOffsetFactor' || key === 'polygonOffsetUnits' ||
+        key === 'wireframe' || key === 'clipIntersection'
       ) {
         pushProp(key, valText);
       }
     }
+  }
+
+  if (customBlend.src || customBlend.dst || customBlend.eq || customBlend.srcA || customBlend.dstA || customBlend.eqA) {
+    const colFields = [
+      `srcFactor: ${customBlend.src ?? `'src-alpha'`}`,
+      `dstFactor: ${customBlend.dst ?? `'one-minus-src-alpha'`}`,
+      `operation: ${customBlend.eq ?? `'add'`}`,
+    ];
+    const alphaFields = [
+      `srcFactor: ${customBlend.srcA ?? customBlend.src ?? `'one'`}`,
+      `dstFactor: ${customBlend.dstA ?? customBlend.dst ?? `'one-minus-src-alpha'`}`,
+      `operation: ${customBlend.eqA ?? customBlend.eq ?? `'add'`}`,
+    ];
+    pushProp('blend', `{ color: { ${colFields.join(', ')} }, alpha: { ${alphaFields.join(', ')} } }`);
+  }
+
+  if (hasStencil) {
+    const sf = [];
+    if (stencilParts.ref !== null) sf.push(`reference: ${stencilParts.ref}`);
+    if (stencilParts.readMask !== null) sf.push(`readMask: ${stencilParts.readMask}`);
+    if (stencilParts.writeMask !== null) sf.push(`writeMask: ${stencilParts.writeMask}`);
+    else if (stencilParts.write === 'false') sf.push(`writeMask: 0`);
+    else if (stencilParts.write === 'true') sf.push(`writeMask: 0xff`);
+    if (stencilParts.compare !== null) sf.push(`compare: ${stencilParts.compare}`);
+    if (stencilParts.failOp !== null) sf.push(`failOp: ${stencilParts.failOp}`);
+    if (stencilParts.depthFailOp !== null) sf.push(`depthFailOp: ${stencilParts.depthFailOp}`);
+    if (stencilParts.passOp !== null) sf.push(`passOp: ${stencilParts.passOp}`);
+    pushProp('stencil', `{ ${sf.join(', ')} }`);
   }
 
   if (ctor === 'ShadowMaterial') {
@@ -337,9 +480,10 @@ function unwrapBufferAttrArg(ts, sourceFile, checker, bindings, argNode) {
   return argNode.getText(sourceFile);
 }
 
-function mapThreeTexFormat(formatText = '', typeText = '') {
-  const f = String(formatText);
-  const t = String(typeText);
+function mapThreeTexFormat(formatText = '', typeText = '', dataExprText = '') {
+  const f = String(formatText || '');
+  const t = String(typeText || '');
+  const d = String(dataExprText || '');
   if (/HalfFloatType/.test(t)) {
     if (/RGFormat/.test(f)) return 'rg16float';
     if (/RedFormat/.test(f)) return 'r16float';
@@ -347,7 +491,15 @@ function mapThreeTexFormat(formatText = '', typeText = '') {
   }
   if (/FloatType/.test(t)) {
     if (/RedFormat/.test(f)) return 'r32float';
+    if (/RGFormat/.test(f)) return 'rg32float';
+    if (/RGBAFormat/.test(f)) return 'rgba32float';
     return 'rgba16float';
+  }
+  if (/RedFormat/.test(f)) return 'r8unorm';
+  if (/RGFormat/.test(f)) return 'rg8unorm';
+  if (!f && !t) {
+    if (/\bUint16Array\b/.test(d)) return 'rgba16float';
+    if (/\bFloat32Array\b/.test(d)) return 'rgba32float';
   }
   return 'rgba8unorm';
 }
@@ -508,14 +660,19 @@ export function lowerGeomMat(ctx) {
   const lightVarNodes = new Map();  // varName -> { ctor, newNode, posExpr, isEnvLight, removeStmts: [] }
   const meshVarNodes = new Map();   // varName -> { newNode, posExpr, rotArgs, scaleExpr, removeStmts: [] }
   const raycasterInfo = new Map();  // varName -> { mode: 'screen'|'world', argsText, setStmt }
-  const bufferAttrVars = new Map(); // varName -> { itemSize: number }
+  const bufferAttrVars = new Map(); // varName -> { itemSize, field, geomExpr, meshRef, mutated, dynamicUsage, updateRange }
+  const geomToMeshId = new Map();   // geomVarName -> meshVarName
+  const dynamicAttrUpdates = new Map(); // stmtNode -> { targetRef, field, attrExpr, itemSize, updateRange, recomputeNormals }
   const dataTexVars = new Set();
+  const dataTexMeta = new Map();    // varName -> { newNode, formatText, typeText }
   const gltfLoaderVars = new Set();
   const rgbeLoaderVars = new Set();
   const imageLoaderVars = new Set();
   const pmremVars = new Set();
   const dracoBoilerplateStmts = new Set();
   let fileReadsGeomParams = false;
+  let fileHasViewer = false;
+  const candidateAttrNeedsUpdates = []; // { stmt, attrVar, field, attrExpr, geomExpr, meshRef, itemSize }
 
   const findScopedBufGeom = (node, varName) => {
     let cur = enclosingScopeOf(node);
@@ -574,8 +731,10 @@ export function lowerGeomMat(ctx) {
         } else if (ctor && BUFFER_ATTR_CTORS.has(ctor)) {
           const szNode = node.initializer.arguments?.[1];
           const sz = szNode && ts.isNumericLiteral(szNode) ? Number(szNode.text) : 3;
-          bufferAttrVars.set(vName, { itemSize: sz > 0 ? sz : 3 });
+          bufferAttrVars.set(vName, { itemSize: sz > 0 ? sz : 3, field: 'positions', geomExpr: null, meshRef: null, mutated: false, dynamicUsage: false, updateRange: null });
         } else if (ctor === 'Mesh') {
+          const gArg = node.initializer.arguments?.[0];
+          if (gArg && ts.isIdentifier(gArg)) geomToMeshId.set(gArg.text, vName);
           meshVarNodes.set(vName, {
             newNode: node.initializer,
             posExpr: null,
@@ -584,6 +743,8 @@ export function lowerGeomMat(ctx) {
             scaleExpr: null,
             removeStmts: [],
           });
+        } else if (ctor === 'WebGLRenderer' || ctor === 'WebGPURenderer') {
+          fileHasViewer = true;
         } else if (ctor === 'DirectionalLight' || ctor === 'HemisphereLight' || ctor === 'AmbientLight' || ctor === 'PointLight' || ctor === 'SpotLight' || ctor === 'RectAreaLight') {
           const isEnvLight = ctor === 'DirectionalLight' || ctor === 'HemisphereLight' || ctor === 'AmbientLight';
           lightVarNodes.set(vName, {
@@ -607,8 +768,9 @@ export function lowerGeomMat(ctx) {
           if (ts.isVariableStatement(node.parent?.parent)) dracoBoilerplateStmts.add(node.parent.parent);
         } else if (ctor === 'DRACOLoader') {
           if (ts.isVariableStatement(node.parent?.parent)) dracoBoilerplateStmts.add(node.parent.parent);
-        } else if (ctor === 'DataTexture' || ctor === 'Data3DTexture') {
+        } else if (ctor === 'DataTexture' || ctor === 'Data3DTexture' || ctor === 'DataArrayTexture') {
           dataTexVars.add(vName);
+          dataTexMeta.set(vName, { newNode: node.initializer, formatText: '', typeText: '' });
         } else if (ctor === 'Raycaster') {
           raycasterInfo.set(vName, { declStmt: ts.isVariableStatement(node.parent?.parent) ? node.parent.parent : null, mode: null, args: [], setStmt: null });
         }
@@ -621,7 +783,20 @@ export function lowerGeomMat(ctx) {
           BUFFER_ATTR_FIELD_MAP.has(node.initializer.name.text)
         ) {
           const attrName = node.initializer.name.text;
-          bufferAttrVars.set(vName, { itemSize: BUFFER_ATTR_DEFAULT_ITEM_SIZE.get(attrName) ?? 3 });
+          const geomNode = node.initializer.expression.expression;
+          const geomExpr = geomNode.getText(sourceFile);
+          const meshRef = (ts.isPropertyAccessExpression(geomNode) && geomNode.name.text === 'geometry')
+            ? geomNode.expression.getText(sourceFile)
+            : null;
+          bufferAttrVars.set(vName, {
+            itemSize: BUFFER_ATTR_DEFAULT_ITEM_SIZE.get(attrName) ?? 3,
+            field: BUFFER_ATTR_FIELD_MAP.get(attrName),
+            geomExpr,
+            meshRef,
+            mutated: false,
+            dynamicUsage: false,
+            updateRange: null,
+          });
         } else if (
           ts.isCallExpression(node.initializer) &&
           ts.isPropertyAccessExpression(node.initializer.expression) &&
@@ -630,9 +805,26 @@ export function lowerGeomMat(ctx) {
           ts.isStringLiteral(node.initializer.arguments[0])
         ) {
           const attrName = node.initializer.arguments[0].text;
-          bufferAttrVars.set(vName, { itemSize: BUFFER_ATTR_DEFAULT_ITEM_SIZE.get(attrName) ?? 3 });
+          const geomNode = node.initializer.expression.expression;
+          const geomExpr = geomNode.getText(sourceFile);
+          const meshRef = (ts.isPropertyAccessExpression(geomNode) && geomNode.name.text === 'geometry')
+            ? geomNode.expression.getText(sourceFile)
+            : null;
+          bufferAttrVars.set(vName, {
+            itemSize: BUFFER_ATTR_DEFAULT_ITEM_SIZE.get(attrName) ?? 3,
+            field: BUFFER_ATTR_FIELD_MAP.get(attrName) ?? 'positions',
+            geomExpr,
+            meshRef,
+            mutated: false,
+            dynamicUsage: false,
+            updateRange: null,
+          });
         }
       }
+    }
+
+    if (ts.isParameter(node) && ts.isIdentifier(node.name) && (node.name.text === 'viewer' || node.name.text === 'renderer')) {
+      fileHasViewer = true;
     }
 
     if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && ts.isPropertyAccessExpression(node.expression.expression)) {
@@ -642,6 +834,27 @@ export function lowerGeomMat(ctx) {
 
       // BufferGeometry.setAttribute / setIndex / computeVertexNormals (scoped!)
       if (ts.isIdentifier(recv)) {
+        if (method === 'setAttribute' && args.length >= 2 && ts.isStringLiteral(args[0]) && ts.isIdentifier(args[1]) && bufferAttrVars.has(args[1].text)) {
+          const ai = bufferAttrVars.get(args[1].text);
+          const f = BUFFER_ATTR_FIELD_MAP.get(args[0].text);
+          if (f) ai.field = f;
+          ai.geomExpr = recv.text;
+        }
+        if (bufferAttrVars.has(recv.text)) {
+          const ai = bufferAttrVars.get(recv.text);
+          if (method === 'setUsage') {
+            if (/DynamicDrawUsage|StreamDrawUsage/.test(args[0]?.getText(sourceFile) ?? '')) ai.dynamicUsage = true;
+            dracoBoilerplateStmts.add(node);
+          } else if (method === 'addUpdateRange' && args.length >= 2) {
+            ai.updateRange = { startExpr: args[0].getText(sourceFile), countExpr: args[1].getText(sourceFile) };
+            ai.mutated = true;
+            dracoBoilerplateStmts.add(node);
+          } else if (method === 'clearUpdateRanges') {
+            dracoBoilerplateStmts.add(node);
+          } else if (/^set(?:X|Y|Z|XY|XYZ|XYZW)?$/.test(method)) {
+            ai.mutated = true;
+          }
+        }
         const b = findScopedBufGeom(node, recv.text);
         if (b && enclosingScopeOf(node) === b.scope) {
           if (method === 'setAttribute' && args.length >= 2 && ts.isStringLiteral(args[0])) {
@@ -757,12 +970,45 @@ export function lowerGeomMat(ctx) {
     ) {
       const lhs = node.expression.left;
       const rhs = node.expression.right;
-      if (
-        lhs.name.text === 'needsUpdate' &&
-        ts.isIdentifier(lhs.expression) &&
-        (dataTexVars.has(lhs.expression.text) || bufferAttrVars.has(lhs.expression.text))
-      ) {
+      // Track direct `pos.array[i] = ...` mutation
+      if (ts.isElementAccessExpression(lhs)) {
+        const arrExpr = lhs.expression;
+        if (ts.isPropertyAccessExpression(arrExpr) && arrExpr.name.text === 'array' && ts.isIdentifier(arrExpr.expression) && bufferAttrVars.has(arrExpr.expression.text)) {
+          bufferAttrVars.get(arrExpr.expression.text).mutated = true;
+        }
+      }
+      // Track `dataTex.format = ...` / `dataTex.type = ...` so Data3DTexture/DataArrayTexture use the exact format
+      if (ts.isIdentifier(lhs.expression) && dataTexMeta.has(lhs.expression.text)) {
+        const meta = dataTexMeta.get(lhs.expression.text);
+        if (lhs.name.text === 'format') { meta.formatText = rhs.getText(sourceFile); dracoBoilerplateStmts.add(node); }
+        else if (lhs.name.text === 'type') { meta.typeText = rhs.getText(sourceFile); dracoBoilerplateStmts.add(node); }
+      }
+      if (lhs.name.text === 'needsUpdate' && ts.isIdentifier(lhs.expression) && dataTexVars.has(lhs.expression.text)) {
         dracoBoilerplateStmts.add(node);
+      } else if (lhs.name.text === 'needsUpdate' && rhs.getText(sourceFile).trim() === 'true') {
+        if (ts.isIdentifier(lhs.expression) && bufferAttrVars.has(lhs.expression.text)) {
+          const ai = bufferAttrVars.get(lhs.expression.text);
+          candidateAttrNeedsUpdates.push({ stmt: node, attrVar: lhs.expression.text, ai, attrExpr: lhs.expression.text });
+        } else if (
+          ts.isPropertyAccessExpression(lhs.expression) &&
+          ts.isPropertyAccessExpression(lhs.expression.expression) &&
+          lhs.expression.expression.name.text === 'attributes' &&
+          BUFFER_ATTR_FIELD_MAP.has(lhs.expression.name.text)
+        ) {
+          const attrName = lhs.expression.name.text;
+          const field = BUFFER_ATTR_FIELD_MAP.get(attrName);
+          const geomNode = lhs.expression.expression.expression;
+          const geomExpr = geomNode.getText(sourceFile);
+          const meshRef = (ts.isPropertyAccessExpression(geomNode) && geomNode.name.text === 'geometry')
+            ? geomNode.expression.getText(sourceFile)
+            : null;
+          candidateAttrNeedsUpdates.push({
+            stmt: node,
+            attrVar: null,
+            ai: { itemSize: BUFFER_ATTR_DEFAULT_ITEM_SIZE.get(attrName) ?? 3, field, geomExpr, meshRef, mutated: true, dynamicUsage: Boolean(meshRef), updateRange: null },
+            attrExpr: `${geomExpr}.${field}`,
+          });
+        }
       }
       if (
         (lhs.name.text === 'x' || lhs.name.text === 'y' || lhs.name.text === 'z') &&
@@ -811,6 +1057,50 @@ export function lowerGeomMat(ctx) {
     ts.forEachChild(node, preScan);
   };
   preScan(sourceFile);
+
+  // Resolve dynamic BufferAttribute `needsUpdate = true` -> `viewer.updateMeshVertices(...)`
+  // vs static geometry utility boilerplate stripping (e.g. standalone `processMesh(g)` with no viewer/mesh/DynamicDrawUsage)
+  for (const cand of candidateAttrNeedsUpdates) {
+    const ai = cand.ai;
+    const mappedMesh = ai.geomExpr && geomToMeshId.has(ai.geomExpr) ? geomToMeshId.get(ai.geomExpr) : null;
+    const isDynamic = Boolean(ai.dynamicUsage || ai.updateRange || ai.meshRef || mappedMesh || fileHasViewer);
+    if (!isDynamic || !(ai.mutated || ai.dynamicUsage || ai.updateRange)) {
+      dracoBoilerplateStmts.add(cand.stmt);
+      continue;
+    }
+    let recomputeNormals = false;
+    const parent = cand.stmt.parent;
+    if (parent && Array.isArray(parent.statements)) {
+      const idx = parent.statements.indexOf(cand.stmt);
+      const next = idx >= 0 ? parent.statements[idx + 1] : null;
+      if (
+        next &&
+        ts.isExpressionStatement(next) &&
+        ts.isCallExpression(next.expression) &&
+        ts.isPropertyAccessExpression(next.expression.expression) &&
+        next.expression.expression.name.text === 'computeVertexNormals'
+      ) {
+        const nextGeom = next.expression.expression.expression.getText(sourceFile);
+        if (!ai.geomExpr || nextGeom === ai.geomExpr) {
+          recomputeNormals = true;
+          dracoBoilerplateStmts.add(next);
+        }
+      }
+    }
+    let targetRef = `'mesh'`;
+    if (mappedMesh) targetRef = `'${mappedMesh}'`;
+    else if (ai.meshRef) targetRef = meshVarNodes.has(ai.meshRef) ? `'${ai.meshRef}'` : `(${ai.meshRef}.mesh ?? ${ai.meshRef})`;
+    else if (ai.geomExpr) targetRef = ai.geomExpr;
+
+    dynamicAttrUpdates.set(cand.stmt, {
+      targetRef,
+      field: ai.field || 'positions',
+      attrExpr: cand.attrExpr,
+      itemSize: ai.itemSize || 3,
+      updateRange: ai.updateRange,
+      recomputeNormals,
+    });
+  }
 
   const preserveParams = fileReadsGeomParams || Boolean(ctx.symbolTable?.readsGeometryParameters) || Boolean(ctx.options?.preserveGeometryParameters);
 
@@ -928,6 +1218,23 @@ export function lowerGeomMat(ctx) {
         : `${b.varName} = raw({ ${entries} });`;
       if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, `BufferGeometry->rawAfterTdz:${b.varName}`)) {
         stats.bufferGeomsCollapsed++;
+        return;
+      }
+    }
+
+    if (dynamicAttrUpdates.has(node)) {
+      const u = dynamicAttrUpdates.get(node);
+      const optParts = [];
+      if (u.updateRange) {
+        const sv = u.itemSize > 1 ? `Math.floor((${u.updateRange.startExpr}) / ${u.itemSize})` : u.updateRange.startExpr;
+        const vc = u.itemSize > 1 ? `Math.floor((${u.updateRange.countExpr}) / ${u.itemSize})` : u.updateRange.countExpr;
+        optParts.push(`startVertex: ${sv}`, `vertexCount: ${vc}`);
+      }
+      if (u.recomputeNormals) optParts.push(`recomputeNormals: true`);
+      const optsArg = optParts.length > 0 ? `, { ${optParts.join(', ')} }` : '';
+      const rep = `viewer.updateMeshVertices(${u.targetRef}, { ${u.field}: ${u.attrExpr} }${optsArg});`;
+      if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'BufferAttribute.needsUpdate->updateMeshVertices')) {
+        stats.geometriesLowered++;
         return;
       }
     }
@@ -1170,6 +1477,7 @@ export function lowerGeomMat(ctx) {
         const isDataTex =
           texType === 'DataTexture' ||
           texType === 'Data3DTexture' ||
+          texType === 'DataArrayTexture' ||
           (ts.isIdentifier(texExpr) && dataTexVars.has(texExpr.text));
         if (isDataTex) {
           const tText = texExpr.getText(sourceFile);
@@ -1394,12 +1702,17 @@ export function lowerGeomMat(ctx) {
         }
       }
 
-      // DataTexture / Data3DTexture -> Gelatin texture descriptor (compatible with MaterialTextures & @gelatin/engine/compute uploadTexture)
+      // DataTexture / Data3DTexture / DataArrayTexture -> Gelatin texture descriptor / uploadTexture
+      const findDataTexMeta = () => {
+        for (const m of dataTexMeta.values()) if (m.newNode === node) return m;
+        return null;
+      };
       if (ctor === 'DataTexture') {
+        const meta = findDataTexMeta();
         const dataExpr = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes, duckTypedParams) : 'new Uint8Array(4)';
         const w = args[1] ? lowerMathSubExpr(args[1], ctx, bindings, localTypes, duckTypedParams) : '1';
         const h = args[2] ? lowerMathSubExpr(args[2], ctx, bindings, localTypes, duckTypedParams) : '1';
-        const fmt = mapThreeTexFormat(args[3]?.getText(sourceFile), args[4]?.getText(sourceFile));
+        const fmt = mapThreeTexFormat(meta?.formatText || args[3]?.getText(sourceFile), meta?.typeText || args[4]?.getText(sourceFile), dataExpr);
         const rep = `{ data: ${dataExpr}, rgba: ${dataExpr}, width: ${w}, height: ${h}, format: '${fmt}', dimension: '2d' }`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'DataTexture->descriptor')) {
           stats.texturesLowered++;
@@ -1407,12 +1720,28 @@ export function lowerGeomMat(ctx) {
         }
       }
       if (ctor === 'Data3DTexture') {
+        const meta = findDataTexMeta();
         const dataExpr = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes, duckTypedParams) : 'new Uint16Array(4)';
         const w = args[1] ? lowerMathSubExpr(args[1], ctx, bindings, localTypes, duckTypedParams) : '1';
         const h = args[2] ? lowerMathSubExpr(args[2], ctx, bindings, localTypes, duckTypedParams) : '1';
         const d = args[3] ? lowerMathSubExpr(args[3], ctx, bindings, localTypes, duckTypedParams) : '1';
-        const rep = `{ data: ${dataExpr}, width: ${w}, height: ${h}, depthOrArrayLayers: ${d}, format: 'rgba16float', dimension: '3d' }`;
+        const fmt = mapThreeTexFormat(meta?.formatText || args[4]?.getText(sourceFile), meta?.typeText || args[5]?.getText(sourceFile), dataExpr);
+        const rep = `{ data: ${dataExpr}, width: ${w}, height: ${h}, depthOrArrayLayers: ${d}, format: '${fmt}', dimension: '3d' }`;
         if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'Data3DTexture->descriptor')) {
+          stats.texturesLowered++;
+          return;
+        }
+      }
+      if (ctor === 'DataArrayTexture') {
+        const meta = findDataTexMeta();
+        addImport(ctx, '@gelatin/engine/compute', 'uploadTexture');
+        const dataExpr = args[0] ? lowerMathSubExpr(args[0], ctx, bindings, localTypes, duckTypedParams) : 'new Uint8Array(4)';
+        const w = args[1] ? lowerMathSubExpr(args[1], ctx, bindings, localTypes, duckTypedParams) : '1';
+        const h = args[2] ? lowerMathSubExpr(args[2], ctx, bindings, localTypes, duckTypedParams) : '1';
+        const d = args[3] ? lowerMathSubExpr(args[3], ctx, bindings, localTypes, duckTypedParams) : '1';
+        const fmt = mapThreeTexFormat(meta?.formatText || args[4]?.getText(sourceFile), meta?.typeText || args[5]?.getText(sourceFile), dataExpr);
+        const rep = `uploadTexture(viewer.device, { data: ${dataExpr}, width: ${w}, height: ${h}, depthOrArrayLayers: ${d}, dimension: '2d-array', format: '${fmt}' })`;
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'DataArrayTexture->uploadTexture')) {
           stats.texturesLowered++;
           return;
         }
@@ -1424,7 +1753,7 @@ export function lowerGeomMat(ctx) {
           return;
         }
       }
-      if (ctor === 'WebGLRenderTarget' || ctor === 'RenderTarget' || ctor === 'WebGLCubeRenderTarget' || ctor === 'CubeRenderTarget') {
+      if (ctor === 'WebGLRenderTarget' || ctor === 'RenderTarget' || ctor === 'WebGLMultipleRenderTargets' || ctor === 'WebGLCubeRenderTarget' || ctor === 'CubeRenderTarget') {
         const spanKey = `${node.getStart(sourceFile)}:${node.getEnd()}`;
         if (ctx.liftedRtSpans?.has(spanKey)) return;
         const rep = lowerRenderTargetExpr(node, ctor, ctx, bindings, localTypes);

@@ -672,7 +672,7 @@ export function makeScreen(video) {
     assert.equal(res.purityReport.pass, true);
   });
 
-  it('19. lowers Points + PointsMaterial (inline & additive blending) to @gelatin/engine/fx#createParticleSystem', async () => {
+  it('19. lowers Points + PointsMaterial (inline & additive blending) to native Wave 5 viewer.drawPoints', async () => {
     const res = await migrateThreeRepo({
       repoName: 'points-fx',
       files: {
@@ -690,14 +690,14 @@ export function makeStars() {
 
     const out = res.files[0].text;
     await assertValidSyntax('src/stars.js', out);
-    assert.ok(out.includes(`from '@gelatin/engine/fx'`), out);
-    assert.ok(out.includes('createParticleSystem('), out);
-    assert.ok(out.includes(`blend: 'additive'`), out);
+    assert.ok(out.includes('viewer.drawPoints('), out);
+    assert.ok(out.includes(`blending: 'additive'`), out);
     assert.ok(out.includes('size: 0.25'), out);
+    assert.ok(!out.includes('createParticleSystem('), 'Wave 5 must use native viewer.drawPoints instead of dust particles');
     assert.equal(res.purityReport.pass, true);
   });
 
-  it('20. lowers Sprite + SpriteMaterial to native Gelatin billboard quad', async () => {
+  it('20. lowers Sprite + SpriteMaterial to native Wave 5 viewer.addSprite billboard', async () => {
     const res = await migrateThreeRepo({
       repoName: 'sprites',
       files: {
@@ -714,10 +714,10 @@ export function addMarker(scene, iconUrl) {
 
     const out = res.files[0].text;
     await assertValidSyntax('src/marker.js', out);
-    assert.ok(out.includes('plane(1, 1)'), out);
-    assert.ok(out.includes('billboard: true'), out);
-    assert.ok(out.includes(`alphaMode: 'BLEND'`), out);
-    assert.ok(out.includes(`scene.add('sprite', sprite.mesh, sprite.material)`), out);
+    assert.ok(out.includes(`viewer.addSprite('sprite',`), out);
+    assert.ok(out.includes('texture: iconUrl'), out);
+    assert.ok(out.includes('opacity: 0.9'), out);
+    assert.ok(!out.includes('plane(1, 1)'), 'Wave 5 must use native viewer.addSprite instead of static plane hack');
     assert.equal(res.purityReport.pass, true);
   });
 

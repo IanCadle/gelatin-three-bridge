@@ -1,9 +1,16 @@
 // Three.js r187 Material hierarchy + direct 1:1 Gelatin v1.3 PBR/KHR mapper + onBeforeCompile hook resolver.
 import {
-  AddEquation, BasicDepthPacking, ClampToEdgeWrapping, DoubleSide, FrontSide, GLSL1,
-  LessEqualDepth, MirroredRepeatWrapping, NormalBlending, OneMinusSrcAlphaFactor,
-  RepeatWrapping, SrcAlphaFactor, TangentSpaceNormalMap,
+  AddEquation, AdditiveBlending, AlwaysStencilFunc, BasicDepthPacking, ClampToEdgeWrapping, ConstantAlphaFactor,
+  ConstantColorFactor, CustomBlending, DecrementStencilOp, DecrementWrapStencilOp, DoubleSide, DstAlphaFactor,
+  DstColorFactor, EqualStencilFunc, FrontSide, GLSL1, GreaterEqualStencilFunc, GreaterStencilFunc, IncrementStencilOp,
+  IncrementWrapStencilOp, InvertStencilOp, KeepStencilOp, LessEqualDepth, LessEqualStencilFunc, LessStencilFunc,
+  MaxEquation, MinEquation, MirroredRepeatWrapping, MultiplyBlending, NeverStencilFunc, NoBlending, NormalBlending,
+  NotEqualStencilFunc, OneFactor, OneMinusConstantAlphaFactor, OneMinusConstantColorFactor, OneMinusDstAlphaFactor,
+  OneMinusDstColorFactor, OneMinusSrcAlphaFactor, OneMinusSrcColorFactor, RepeatWrapping, ReplaceStencilOp,
+  ReverseSubtractEquation, SrcAlphaFactor, SrcAlphaSaturateFactor, SrcColorFactor, SubtractEquation,
+  SubtractiveBlending, TangentSpaceNormalMap, ZeroFactor, ZeroStencilOp,
 } from './constants.mjs';
+import { mapThreeTexFormat } from './textures.mjs';
 import { Color, EventDispatcher, MathUtils, Vector2 } from './math.mjs';
 import { ShaderChunk, ShaderLib, cloneUniforms } from './shader-chunks.mjs';
 import { normalView } from './tsl-compiler.mjs';
@@ -42,7 +49,15 @@ export class Material extends EventDispatcher {
     this.depthWrite = true;
     this.colorWrite = true;
     this.stencilWrite = false;
+    this.stencilWriteMask = 0xff;
+    this.stencilFunc = AlwaysStencilFunc;
+    this.stencilRef = 0;
+    this.stencilFuncMask = 0xff;
+    this.stencilFail = KeepStencilOp;
+    this.stencilZFail = KeepStencilOp;
+    this.stencilZPass = KeepStencilOp;
     this.clippingPlanes = null;
+    this.clipIntersection = false;
     this.clipShadows = false;
     this.polygonOffset = false;
     this.polygonOffsetFactor = 0;
@@ -94,7 +109,15 @@ export class Material extends EventDispatcher {
     this.depthWrite = src.depthWrite;
     this.colorWrite = src.colorWrite;
     this.stencilWrite = src.stencilWrite;
+    this.stencilWriteMask = src.stencilWriteMask;
+    this.stencilFunc = src.stencilFunc;
+    this.stencilRef = src.stencilRef;
+    this.stencilFuncMask = src.stencilFuncMask;
+    this.stencilFail = src.stencilFail;
+    this.stencilZFail = src.stencilZFail;
+    this.stencilZPass = src.stencilZPass;
     this.clippingPlanes = Array.isArray(src.clippingPlanes) ? src.clippingPlanes.map((p) => (typeof p?.clone === 'function' ? p.clone() : p)) : src.clippingPlanes;
+    this.clipIntersection = Boolean(src.clipIntersection);
     this.clipShadows = src.clipShadows;
     this.polygonOffset = src.polygonOffset;
     this.polygonOffsetFactor = src.polygonOffsetFactor;
@@ -377,6 +400,18 @@ export function toGelatinTexture(tex) {
     return Object.keys(xf).length ? { texture: tex.sourceTexture, ...xf } : tex.sourceTexture;
   }
   const img = tex.image;
+  if ((tex.isDataArrayTexture || tex.isData3DTexture) && img?.data && img.width > 0 && img.height > 0) {
+    return {
+      data: img.data,
+      width: img.width,
+      height: img.height,
+      depthOrArrayLayers: img.depth ?? 1,
+      dimension: tex.isDataArrayTexture ? '2d-array' : '3d',
+      viewDimension: tex.isDataArrayTexture ? '2d-array' : '3d',
+      format: mapThreeTexFormat(tex.format, tex.type, tex.colorSpace),
+      ...xf,
+    };
+  }
   if (tex.isDataTexture && img?.data && img.width > 0 && img.height > 0) {
     return { rgba: img.data, width: img.width, height: img.height, ...xf };
   }
@@ -411,10 +446,53 @@ export function isFastPathMaterial(mat) {
   if (!mat) return true;
   if (mat.isShaderMaterial || mat.isRawShaderMaterial || mat.isNodeMaterial || mat.isShadowMaterial) return false;
   if (mat._hasCustomOnBeforeCompile?.()) return false;
-  if (mat.depthTest === false) return false;
-  if ((mat.isLineBasicMaterial || mat.isPointsMaterial) && mat.transparent) return false;
   return true;
 }
+
+const BLEND_FACTOR_MAP = {
+  [ZeroFactor]: 'zero',
+  [OneFactor]: 'one',
+  [SrcColorFactor]: 'src',
+  [OneMinusSrcColorFactor]: 'one-minus-src',
+  [SrcAlphaFactor]: 'src-alpha',
+  [OneMinusSrcAlphaFactor]: 'one-minus-src-alpha',
+  [DstColorFactor]: 'dst',
+  [OneMinusDstColorFactor]: 'one-minus-dst',
+  [DstAlphaFactor]: 'dst-alpha',
+  [OneMinusDstAlphaFactor]: 'one-minus-dst-alpha',
+  [SrcAlphaSaturateFactor]: 'src-alpha-saturated',
+  [ConstantColorFactor]: 'constant',
+  [OneMinusConstantColorFactor]: 'one-minus-constant',
+  [ConstantAlphaFactor]: 'constant',
+  [OneMinusConstantAlphaFactor]: 'one-minus-constant',
+};
+const BLEND_OP_MAP = {
+  [AddEquation]: 'add',
+  [SubtractEquation]: 'subtract',
+  [ReverseSubtractEquation]: 'reverse-subtract',
+  [MinEquation]: 'min',
+  [MaxEquation]: 'max',
+};
+const STENCIL_COMPARE_MAP = {
+  [NeverStencilFunc]: 'never',
+  [LessStencilFunc]: 'less',
+  [EqualStencilFunc]: 'equal',
+  [LessEqualStencilFunc]: 'less-equal',
+  [GreaterStencilFunc]: 'greater',
+  [NotEqualStencilFunc]: 'not-equal',
+  [GreaterEqualStencilFunc]: 'greater-equal',
+  [AlwaysStencilFunc]: 'always',
+};
+const STENCIL_OP_MAP = {
+  [ZeroStencilOp]: 'zero',
+  [KeepStencilOp]: 'keep',
+  [ReplaceStencilOp]: 'replace',
+  [IncrementStencilOp]: 'increment-clamp',
+  [DecrementStencilOp]: 'decrement-clamp',
+  [IncrementWrapStencilOp]: 'increment-wrap',
+  [DecrementWrapStencilOp]: 'decrement-wrap',
+  [InvertStencilOp]: 'invert',
+};
 
 const INCLUDE_RE = /^[ \t]*#include +<([\w\d./]+)>/gm;
 
@@ -449,12 +527,22 @@ export function resolveOnBeforeCompile(mat, renderer = null) {
   return shader;
 }
 
-/** Map any standard Three.js material directly into a Gelatin v1.3 material descriptor (full Khronos PBR parity!). */
+/** Map any standard Three.js material directly into a Gelatin Wave 5 material descriptor (full Khronos PBR + render-state parity!). */
 export function toGelatinMaterial(mat) {
   if (!mat) return { color: [0.8, 0.8, 0.8], roughness: 0.5 };
   const c = mat.color ?? { r: 1, g: 1, b: 1 };
   const isGlass = (mat.transmission ?? 0) > 0.05;
-  const layer = isGlass ? 'glass' : mat.alphaTest > 0 || mat.alphaHash ? 'cutout' : mat.transparent || mat.opacity < 0.999 ? 'wboit' : 'opaque';
+  const hasCustomBlend = mat.blending === AdditiveBlending || mat.blending === MultiplyBlending
+    || mat.blending === SubtractiveBlending || mat.blending === CustomBlending;
+  const layer = isGlass
+    ? 'glass'
+    : mat.alphaTest > 0 || mat.alphaHash
+      ? 'cutout'
+      : hasCustomBlend
+        ? 'blend'
+        : mat.transparent || mat.opacity < 0.999
+          ? 'wboit'
+          : 'opaque';
   const out = {
     id: `three_mat_${mat.id}`,
     ...(mat.name ? { name: mat.name } : {}),
@@ -465,8 +553,78 @@ export function toGelatinMaterial(mat) {
     opacity: mat.opacity ?? 1,
     alphaCutoff: mat.alphaTest ?? 0,
     doubleSided: mat.side === DoubleSide,
-    unlit: Boolean(mat.isMeshBasicMaterial || mat.isLineBasicMaterial || mat.isPointsMaterial),
+    unlit: Boolean(mat.isMeshBasicMaterial || mat.isLineBasicMaterial || mat.isLineMaterial || mat.isPointsMaterial || mat.isSpriteMaterial),
   };
+  if (mat.depthTest === false) out.depthTest = false;
+  if (mat.depthWrite === false || (mat.depthWrite === true && layer !== 'opaque' && layer !== 'cutout')) {
+    out.depthWrite = Boolean(mat.depthWrite);
+  }
+  if (mat.colorWrite === false) out.colorWrite = false;
+  if (mat.blending === AdditiveBlending) out.blending = 'additive';
+  else if (mat.blending === MultiplyBlending) out.blending = 'multiply';
+  else if (mat.blending === SubtractiveBlending) out.blending = 'subtractive';
+  else if (mat.blending === CustomBlending) {
+    out.blending = 'custom';
+    out.blend = {
+      color: {
+        srcFactor: BLEND_FACTOR_MAP[mat.blendSrc] ?? 'src-alpha',
+        dstFactor: BLEND_FACTOR_MAP[mat.blendDst] ?? 'one-minus-src-alpha',
+        operation: BLEND_OP_MAP[mat.blendEquation] ?? 'add',
+      },
+      alpha: {
+        srcFactor: BLEND_FACTOR_MAP[mat.blendSrcAlpha ?? mat.blendSrc] ?? 'one',
+        dstFactor: BLEND_FACTOR_MAP[mat.blendDstAlpha ?? mat.blendDst] ?? 'one-minus-src-alpha',
+        operation: BLEND_OP_MAP[mat.blendEquationAlpha ?? mat.blendEquation] ?? 'add',
+      },
+    };
+  } else if (mat.premultipliedAlpha && mat.blending !== NoBlending) {
+    out.blending = 'premultiplied';
+  }
+  if (mat.polygonOffset) {
+    out.polygonOffset = true;
+    out.polygonOffsetFactor = Number(mat.polygonOffsetFactor) || 0;
+    out.polygonOffsetUnits = Number(mat.polygonOffsetUnits) || 0;
+  }
+  if (mat.wireframe) {
+    out.wireframe = true;
+    if (mat.wireframeLinewidth != null && mat.wireframeLinewidth > 0) out.wireframeWidth = mat.wireframeLinewidth;
+  }
+  if (Array.isArray(mat.clippingPlanes) && mat.clippingPlanes.length > 0) {
+    out.clipPlanes = mat.clippingPlanes.map((p) => (
+      Array.isArray(p) || ArrayBuffer.isView(p)
+        ? [p[0], p[1], p[2], p[3]]
+        : [p.normal?.x ?? 0, p.normal?.y ?? 1, p.normal?.z ?? 0, p.constant ?? 0]
+    ));
+    if (mat.clipIntersection) out.clipIntersection = true;
+  }
+  if (mat.stencilWrite || (mat.stencilFunc != null && mat.stencilFunc !== AlwaysStencilFunc)) {
+    out.stencil = {
+      compare: STENCIL_COMPARE_MAP[mat.stencilFunc] ?? 'always',
+      failOp: STENCIL_OP_MAP[mat.stencilFail] ?? 'keep',
+      depthFailOp: STENCIL_OP_MAP[mat.stencilZFail] ?? 'keep',
+      passOp: STENCIL_OP_MAP[mat.stencilZPass] ?? 'keep',
+      readMask: mat.stencilFuncMask ?? 0xff,
+      writeMask: mat.stencilWrite ? (mat.stencilWriteMask ?? 0xff) : 0,
+      reference: (mat.stencilRef ?? 0) & 0xff,
+    };
+  }
+  if (mat.isPointsMaterial) {
+    out.pointSize = Number(mat.size) > 0 ? mat.size : 4;
+    out.sizeAttenuation = Boolean(mat.sizeAttenuation);
+    if (mat.pointShape) out.pointShape = mat.pointShape;
+  }
+  if (mat.isLineBasicMaterial || mat.isLineDashedMaterial || mat.isLineMaterial) {
+    out.lineWidth = Number(mat.linewidth) > 0 ? mat.linewidth : 1;
+    if (mat.worldUnits) out.lineWorldUnits = true;
+    if (mat.isLineDashedMaterial || mat.dashed) {
+      out.lineDash = [Number(mat.dashSize) || 3, Number(mat.gapSize) || 1];
+    }
+  }
+  if (mat.isSpriteMaterial) {
+    out.billboard = true;
+    out.spriteRotation = Number(mat.rotation) || 0;
+    out.sizeAttenuation = mat.sizeAttenuation !== false;
+  }
   if (mat.emissive) {
     out.emissive = [mat.emissive.r, mat.emissive.g, mat.emissive.b];
     out.emissiveIntensity = mat.emissiveIntensity ?? 1;

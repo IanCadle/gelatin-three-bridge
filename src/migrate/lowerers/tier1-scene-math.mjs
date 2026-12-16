@@ -38,15 +38,17 @@ const SUBPATH_SYMBOL_MAP = new Map([
 ]);
 
 const LOWERABLE_ALIAS_CTORS = new Set([
-  'Vector2', 'Vector3', 'Vector4', 'Color', 'Matrix4', 'Quaternion', 'Euler', 'Box3',
-  'Scene', 'PerspectiveCamera', 'OrthographicCamera', 'WebGLRenderer', 'WebGPURenderer',
+  'Vector2', 'Vector3', 'Vector4', 'Color', 'Matrix4', 'Quaternion', 'Euler', 'Box3', 'Plane',
+  'Scene', 'PerspectiveCamera', 'OrthographicCamera', 'WebGLRenderer', 'WebGPURenderer', 'CubeCamera',
   'BufferGeometry', 'BufferAttribute', 'Float32BufferAttribute', 'Uint32BufferAttribute', 'Uint16BufferAttribute',
   'BoxGeometry', 'SphereGeometry', 'CylinderGeometry', 'ConeGeometry', 'PlaneGeometry', 'TorusGeometry',
   'OctahedronGeometry', 'DodecahedronGeometry', 'IcosahedronGeometry', 'TubeGeometry', 'LatheGeometry',
   'ExtrudeGeometry', 'Shape', 'ShapeGeometry', 'CatmullRomCurve3', 'ShapeUtils',
-  'Mesh', 'Group', 'InstancedMesh', 'Raycaster',
+  'Mesh', 'Group', 'InstancedMesh', 'Points', 'Sprite', 'Line', 'LineSegments', 'LineLoop',
+  'Line2', 'LineSegments2', 'LineGeometry', 'LineSegmentsGeometry', 'Raycaster',
   'MeshStandardMaterial', 'MeshPhysicalMaterial', 'MeshBasicMaterial', 'MeshLambertMaterial', 'MeshPhongMaterial',
-  'ShadowMaterial', 'LineBasicMaterial', 'DataTexture', 'Data3DTexture', 'DepthTexture',
+  'ShadowMaterial', 'LineBasicMaterial', 'LineMaterial', 'PointsMaterial', 'SpriteMaterial',
+  'DataTexture', 'Data3DTexture', 'DataArrayTexture', 'DepthTexture', 'WebGLMultipleRenderTargets',
   'DirectionalLight', 'HemisphereLight', 'AmbientLight', 'PointLight', 'SpotLight', 'RectAreaLight',
   'MathUtils', 'ImageLoader', 'AnimationMixer',
 ]);
@@ -606,12 +608,28 @@ export function resolveLoweredVectorComponent(node, ts, checker, bindings, local
  * Recursively render an expression while lowering nested `Vector2`/`Vector3`/`Vector4`/`Color`/`Quaternion`
  * constructors, method chains, and `.x`/`.y`/`.z`/`.w` (or `?.x`...) tuple accesses (e.g. `-out.y` -> `-out[1]`).
  */
+export function lowerPlaneExpression(node, ctx, bindings, localTypes = null, duckTypedParams = null) {
+  const { ts } = ctx;
+  const args = node?.arguments ?? [];
+  const nExpr = args[0] ? lowerVec3Expression(args[0], ctx, bindings, localTypes, duckTypedParams) : '[1, 0, 0]';
+  const cExpr = args[1] ? lowerMathSubExpr(args[1], ctx, bindings, localTypes, duckTypedParams) : '0';
+  const trimmed = nExpr.trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1).trim();
+    return inner ? `[${inner}, ${cExpr}]` : `[1, 0, 0, ${cExpr}]`;
+  }
+  return `[...${nExpr}, ${cExpr}]`;
+}
+
 export function lowerMathSubExpr(node, ctx, bindings, localTypes = null, duckTypedParams = null) {
   const { ts, checker, sourceFile } = ctx;
   if (!node) return '';
 
   if (ts.isSpreadElement(node)) {
     return `...${lowerMathSubExpr(node.expression, ctx, bindings, localTypes, duckTypedParams)}`;
+  }
+  if (ts.isArrayLiteralExpression(node)) {
+    return `[${node.elements.map((el) => lowerMathSubExpr(el, ctx, bindings, localTypes, duckTypedParams)).join(', ')}]`;
   }
   const comp = resolveLoweredVectorComponent(node, ts, checker, bindings, localTypes, duckTypedParams, sourceFile);
   if (comp) {
@@ -634,6 +652,9 @@ export function lowerMathSubExpr(node, ctx, bindings, localTypes = null, duckTyp
     const ctor = resolveThreeCtorName(node.expression, ts, checker, bindings);
     if (ctor === 'Vector2' || ctor === 'Vector3' || ctor === 'Vector4') {
       return lowerVec3Expression(node, ctx, bindings, localTypes, duckTypedParams);
+    }
+    if (ctor === 'Plane') {
+      return lowerPlaneExpression(node, ctx, bindings, localTypes, duckTypedParams);
     }
     if (ctor === 'Color') {
       return lowerColorExpression(node, ctx, bindings, localTypes, duckTypedParams);
@@ -1139,6 +1160,7 @@ const TS_TYPE_LOWER_MAP = new Map([
   ['Euler', '[number, number, number, number]'],
   ['Color', 'string | [number, number, number]'],
   ['Box3', 'Bounds'],
+  ['Plane', '[number, number, number, number]'],
   ['Scene', 'ReturnType<typeof createScene>'],
   ['PerspectiveCamera', 'CameraPose'],
   ['OrthographicCamera', 'CameraPose'],
@@ -1445,7 +1467,7 @@ export function lowerSceneMath(ctx) {
           else if (/AgX/i.test(rhsText)) info.toneMapping = 'agx';
           else if (/Neutral/i.test(rhsText)) info.toneMapping = 'neutral';
           info.boilerplateStmts.push(node);
-        } else if (lhs.name.text === 'outputColorSpace' || lhs.name.text === 'toneMappingExposure') {
+        } else if (lhs.name.text === 'outputColorSpace' || lhs.name.text === 'toneMappingExposure' || lhs.name.text === 'localClippingEnabled') {
           info.boilerplateStmts.push(node);
         }
       } else if (
@@ -1533,6 +1555,37 @@ export function lowerSceneMath(ctx) {
     for (const info of rendererInfo.values()) {
       if (info.boilerplateStmts.includes(node)) {
         emitRemoveLine(ctx, node.getStart(sourceFile), node.getEnd(), `remove-renderer-boilerplate:${info.varName}`);
+        return;
+      }
+    }
+
+    // 2b. `renderer.clippingPlanes = [...]` -> `viewer.setClipPlanes([...])` & `renderer.localClippingEnabled = ...` strip
+    if (
+      ts.isExpressionStatement(node) &&
+      ts.isBinaryExpression(node.expression) &&
+      node.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(node.expression.left)
+    ) {
+      const lhs = node.expression.left;
+      const recv = lhs.expression;
+      const recvText = recv.getText(sourceFile);
+      const recvType = resolveExprThreeType(recv, ts, checker, bindings, localTypes, duckTypedParams, sourceFile);
+      const isRendererRecv =
+        recvType === 'WebGLRenderer' ||
+        recvType === 'WebGPURenderer' ||
+        viewerVarNames.has(recvText) ||
+        recvText === 'renderer' ||
+        recvText === 'viewer';
+      if (isRendererRecv && lhs.name.text === 'clippingPlanes') {
+        const planesExpr = lowerMathSubExpr(node.expression.right, ctx, bindings, localTypes, duckTypedParams);
+        const targetVar = viewerVarNames.has(recvText) ? recvText : (recvText === 'renderer' ? 'viewer' : recvText);
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), `${targetVar}.setClipPlanes(${planesExpr});`, 'renderer.clippingPlanes->setClipPlanes')) {
+          stats.viewportsLowered++;
+          return;
+        }
+      }
+      if (isRendererRecv && lhs.name.text === 'localClippingEnabled') {
+        emitRemoveLine(ctx, node.getStart(sourceFile), node.getEnd(), 'remove-localClippingEnabled');
         return;
       }
     }
@@ -1859,6 +1912,14 @@ export function lowerSceneMath(ctx) {
             stats.mathOpsLowered++;
             return;
           }
+        }
+      }
+
+      if (ctor === 'Plane') {
+        const rep = lowerPlaneExpression(node, ctx, bindings, localTypes, duckTypedParams);
+        if (emitPatch(ctx, node.getStart(sourceFile), node.getEnd(), rep, 'Plane->vec4')) {
+          stats.mathOpsLowered++;
+          return;
         }
       }
 

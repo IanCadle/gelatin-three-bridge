@@ -36,3 +36,8 @@ export { TAARenderPass } from './postprocessing/TAARenderPass.mjs';
 export { SMAAPass } from './postprocessing/SMAAPass.mjs';
 export { OutputPass } from './postprocessing/OutputPass.mjs';
 export { ShaderPass } from './postprocessing/ShaderPass.mjs';
+export { Line2 } from './lines/Line2.mjs';
+export { LineSegments2 } from './lines/LineSegments2.mjs';
+export { LineGeometry } from './lines/LineGeometry.mjs';
+export { LineSegmentsGeometry } from './lines/LineSegmentsGeometry.mjs';
+export { LineMaterial } from './lines/LineMaterial.mjs';

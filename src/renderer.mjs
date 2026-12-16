@@ -219,8 +219,30 @@ export class CubeCamera {
       return cam;
     });
   }
+  updateMatrixWorld() {}
   update(renderer, scene) {
     if (!renderer || !scene) return;
+    const g4 = renderer._g4Renderer;
+    if (g4?.initialized && typeof g4.renderToCubemap === 'function') {
+      renderer._syncScene?.(scene, this.children[0]);
+      const rt = this.renderTarget;
+      const nowSec = typeof performance !== 'undefined' ? performance.now() * 0.001 : 0;
+      const handle = g4.renderToCubemap([this.position.x, this.position.y, this.position.z], nowSec, {
+        size: rt?.width ?? 256,
+        near: this.near,
+        far: this.far,
+        pmrem: Boolean(rt?.texture?.generateMipmaps),
+        target: this._g4CubeHandle ?? null,
+      });
+      if (handle && rt?.texture) {
+        this._g4CubeHandle = handle;
+        rt.texture.sourceTexture = handle.texture;
+        rt.texture.userData._g4Cubemap = handle;
+        rt.texture.userData._g4GpuTexture = handle.texture;
+        rt.texture.needsUpdate = true;
+        return;
+      }
+    }
     const prevRt = renderer.getRenderTarget();
     const prevFace = renderer.getActiveCubeFace();
     const prevMip = renderer.getActiveMipmapLevel();
@@ -1329,8 +1351,42 @@ export class WebGLRenderer {
         ^ ((m.metalnessMap?.version ?? 0) * 1031)
         ^ ((m.aoMap?.version ?? 0) * 2053)
         ^ ((m.emissiveMap?.version ?? 0) * 4099)
-        ^ ((m.alphaMap?.version ?? 0) * 8209);
+        ^ ((m.alphaMap?.version ?? 0) * 8209)
+        ^ (m.depthTest === false ? 1 << 17 : 0)
+        ^ (m.depthWrite === false ? 1 << 18 : 0)
+        ^ (m.colorWrite === false ? 1 << 19 : 0)
+        ^ ((m.blending | 0) << 20)
+        ^ (m.wireframe ? 1 << 24 : 0)
+        ^ (m.polygonOffset ? 1 << 25 : 0)
+        ^ (m.stencilWrite ? 1 << 26 : 0)
+        ^ (((m.stencilRef | 0) & 0xff) << 2)
+        ^ ((m.clippingPlanes?.length ?? 0) << 10);
     };
+    const geomVerKey = (g) => {
+      const a = g?.attributes;
+      if (!a) return 0;
+      return ((a.position?.version ?? 0) * 31)
+        ^ ((a.normal?.version ?? 0) * 131)
+        ^ ((a.uv?.version ?? 0) * 521)
+        ^ ((a.uv1?.version ?? a.uv2?.version ?? 0) * 1031)
+        ^ ((a.color?.version ?? 0) * 2053)
+        ^ ((a.tangent?.version ?? 0) * 4099)
+        ^ ((a.size?.version ?? 0) * 8209);
+    };
+
+    // Sync global renderer.clippingPlanes -> g4.setClipPlanes(...)
+    const globalPlanes = Array.isArray(this.clippingPlanes) && this.clippingPlanes.length > 0
+      ? this.clippingPlanes.map((p) => (
+        Array.isArray(p) || ArrayBuffer.isView(p)
+          ? [p[0], p[1], p[2], p[3]]
+          : [p.normal?.x ?? 0, p.normal?.y ?? 1, p.normal?.z ?? 0, p.constant ?? 0]
+      ))
+      : null;
+    const clipHash = globalPlanes ? globalPlanes.map((p) => p.map((v) => Number(v).toFixed(5)).join(',')).join('|') : '';
+    if (clipHash !== (this._lastClipHash ?? '')) {
+      this._lastClipHash = clipHash;
+      g4?.setClipPlanes?.(globalPlanes);
+    }
 
     let lightsHash = '';
     let areaLightsHash = '';
@@ -1420,16 +1476,36 @@ export class WebGLRenderer {
         hemiGndB += gc.b * obj.intensity;
         return;
       }
-      if (!obj.isMesh && !obj.isLine && !obj.isPoints) return;
+      if (!obj.isMesh && !obj.isLine && !obj.isPoints && !obj.isSprite && !obj.isLine2 && !obj.isLineSegments2) return;
       if (camera?.layers && obj.layers && !camera.layers.test(obj.layers)) return;
-      const geom = obj.geometry;
-      if (!geom?.attributes?.position) return;
+      const geom = obj.isSprite
+        ? (this._spriteQuadGeom ?? (this._spriteQuadGeom = {
+          id: -9001,
+          attributes: {
+            position: { array: new Float32Array([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0]), itemSize: 3, count: 4, version: 0 },
+            normal: { array: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]), itemSize: 3, count: 4, version: 0 },
+            uv: { array: new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]), itemSize: 2, count: 4, version: 0 },
+          },
+          index: { array: new Uint32Array([0, 1, 2, 0, 2, 3]), count: 6, version: 0 },
+        }))
+        : obj.geometry;
+      if (!geom?.attributes?.position && !(geom?.attributes?.instanceStart && geom?.attributes?.instanceEnd)) return;
 
       const mat = scene.overrideMaterial ?? (Array.isArray(obj.material) ? obj.material[0] : obj.material);
       if (mat && mat.visible === false) return;
       obj.onBeforeRender?.(this, scene, camera, geom, mat, null);
 
-      const topology = obj.isPoints ? 'point-list' : (obj.isLineSegments || obj.isLine) ? 'line-list' : 'triangle-list';
+      const topology = obj.isSprite
+        ? 'sprite'
+        : obj.isPoints
+          ? 'point-list'
+          : (obj.isLineSegments || obj.isLineSegments2)
+            ? 'line-list'
+            : obj.isLineLoop
+              ? 'line-loop'
+              : (obj.isLine || obj.isLine2)
+                ? 'line-strip'
+                : 'triangle-list';
       const fast = isFastPathMaterial(mat) && !(obj.isSkinnedMesh && obj.skeleton);
       const isInst = Boolean(obj.isInstancedMesh);
       const count = isInst ? obj.count : 1;
@@ -1545,6 +1621,46 @@ export class WebGLRenderer {
               g4?.updateTransform?.(id, { matrix: Float32Array.from(e) });
             }
           }
+          const gv = geomVerKey(geom);
+          if (rec.geomId === geom.id && rec.geomVer !== gv) {
+            rec.geomVer = gv;
+            const a = geom.attributes;
+            const patch = {};
+            const attrsToClear = [];
+            const checkAttr = (srcKey, dstKey) => {
+              const attr = a[srcKey];
+              if (!attr) return;
+              const prevV = rec.attrVers?.[srcKey] ?? -1;
+              if (attr.version !== prevV) {
+                if (rec.attrVers) rec.attrVers[srcKey] = attr.version;
+                patch[dstKey] = attr.array;
+                attrsToClear.push(attr);
+              }
+            };
+            checkAttr('position', 'positions');
+            checkAttr('normal', 'normals');
+            checkAttr('uv', 'uvs');
+            checkAttr('uv1', 'uvs1');
+            checkAttr('color', 'colors');
+            checkAttr('tangent', 'tangents');
+            checkAttr('size', 'sizes');
+            if (Object.keys(patch).length > 0 && typeof g4?.updateMeshVertices === 'function') {
+              const primaryAttr = a.position ?? attrsToClear[0];
+              const ranges = primaryAttr?.updateRanges;
+              if (Array.isArray(ranges) && ranges.length > 0) {
+                const stride = primaryAttr.itemSize || 3;
+                for (let rIdx = 0; rIdx < ranges.length; rIdx++) {
+                  const rg = ranges[rIdx];
+                  const startVertex = Math.floor((rg.start ?? 0) / stride);
+                  const vertexCount = rg.count > 0 ? Math.floor(rg.count / stride) : undefined;
+                  g4.updateMeshVertices(id, patch, { startVertex, ...(vertexCount !== undefined ? { vertexCount } : {}) });
+                }
+              } else {
+                g4.updateMeshVertices(id, patch);
+              }
+              for (let cIdx = 0; cIdx < attrsToClear.length; cIdx++) attrsToClear[cIdx].clearUpdateRanges?.();
+            }
+          }
           const mv = matVerKey(mat);
           if (mat && rec.matVer !== mv) {
             rec.matVer = mv;
@@ -1651,11 +1767,26 @@ export class WebGLRenderer {
           }
         }
         const baseGm = cachedMat.gm;
-        const gm = it.instColor ? { ...baseGm, id: `${it.id}_ic`, color: it.instColor } : baseGm;
+        const gm = it.instColor
+          ? { ...baseGm, id: `${it.id}_ic`, color: it.instColor }
+          : (it.obj.isSprite && it.obj.center
+            ? { ...baseGm, id: `${it.id}_sp`, spriteCenter: [it.obj.center.x, it.obj.center.y] }
+            : baseGm);
         g4Scene.add(it.id, mesh, gm, { matrix: it.matrix, castShadow: it.obj.castShadow, receiveShadow: it.obj.receiveShadow });
+        const ga = it.geom?.attributes ?? {};
         this._g4Objects.set(it.id, {
           obj: it.obj, g4Id: it.id, worldVer: it.obj._worldVersion,
           matVer: mv, instVer: it.obj.instanceMatrix?.version ?? 0, geomId: it.geom.id,
+          geomVer: geomVerKey(it.geom),
+          attrVers: {
+            position: ga.position?.version ?? -1,
+            normal: ga.normal?.version ?? -1,
+            uv: ga.uv?.version ?? -1,
+            uv1: ga.uv1?.version ?? ga.uv2?.version ?? -1,
+            color: ga.color?.version ?? -1,
+            tangent: ga.tangent?.version ?? -1,
+            size: ga.size?.version ?? -1,
+          },
         });
       }
     }

@@ -1,7 +1,7 @@
 // Three.js r187 spec-compatible Texture hierarchy including Data3DTexture ('3d') & ExternalTexture (raw GPUTexture).
 import {
-  ClampToEdgeWrapping, DepthFormat, LinearFilter, LinearMipmapLinearFilter, NearestFilter,
-  NoColorSpace, RepeatWrapping, RGBAFormat, UnsignedByteType, UnsignedIntType, UVMapping,
+  ClampToEdgeWrapping, DepthFormat, FloatType, HalfFloatType, LinearFilter, LinearMipmapLinearFilter, NearestFilter,
+  NoColorSpace, RedFormat, RepeatWrapping, RGBAFormat, RGFormat, SRGBColorSpace, UnsignedByteType, UnsignedIntType, UVMapping,
 } from './constants.mjs';
 import { EventDispatcher, Matrix3, MathUtils, Vector2 } from './math.mjs';
 
@@ -119,6 +119,23 @@ export class DataTexture extends Texture {
   }
 }
 
+/** Map Three.js `(format, type, colorSpace)` to a WebGPU 1.0 `GPUTextureFormat` string. */
+export function mapThreeTexFormat(format = RGBAFormat, type = UnsignedByteType, colorSpace = NoColorSpace) {
+  if (format === RedFormat) {
+    if (type === FloatType) return 'r32float';
+    if (type === HalfFloatType) return 'r16float';
+    return 'r8unorm';
+  }
+  if (format === RGFormat) {
+    if (type === FloatType) return 'rg32float';
+    if (type === HalfFloatType) return 'rg16float';
+    return 'rg8unorm';
+  }
+  if (type === FloatType) return 'rgba32float';
+  if (type === HalfFloatType) return 'rgba16float';
+  return colorSpace === SRGBColorSpace ? 'rgba8unorm-srgb' : 'rgba8unorm';
+}
+
 export class DataArrayTexture extends Texture {
   constructor(data = null, width = 1, height = 1, depth = 1) {
     super({ data, width, height, depth }, undefined, ClampToEdgeWrapping, ClampToEdgeWrapping, NearestFilter, NearestFilter);
@@ -126,6 +143,19 @@ export class DataArrayTexture extends Texture {
     this.viewDimension = '2d-array';
     this.generateMipmaps = false;
     this.flipY = false;
+  }
+  toGelatinUploadDesc() {
+    const img = this.image ?? {};
+    return {
+      data: img.data,
+      width: img.width ?? 1,
+      height: img.height ?? 1,
+      depthOrArrayLayers: img.depth ?? 1,
+      dimension: '2d-array',
+      viewDimension: '2d-array',
+      format: mapThreeTexFormat(this.format, this.type, this.colorSpace),
+      mipmaps: Boolean(this.generateMipmaps),
+    };
   }
 }
 
@@ -137,6 +167,19 @@ export class Data3DTexture extends Texture {
     this.wrapR = ClampToEdgeWrapping;
     this.generateMipmaps = false;
     this.flipY = false;
+  }
+  toGelatinUploadDesc() {
+    const img = this.image ?? {};
+    return {
+      data: img.data,
+      width: img.width ?? 1,
+      height: img.height ?? 1,
+      depthOrArrayLayers: img.depth ?? 1,
+      dimension: '3d',
+      viewDimension: '3d',
+      format: mapThreeTexFormat(this.format, this.type, this.colorSpace),
+      mipmaps: Boolean(this.generateMipmaps),
+    };
   }
 }
 
