@@ -555,6 +555,7 @@ test('15. analyzePassGraph() slices tokyo-platform optics.ts (makeTarget factory
           renderer.setRenderTarget(linearZ);
           resolveZ.render(renderer);
           renderer.setRenderTarget(taaHistory[1 - taaIndex]);
+          aoPass.render(renderer);
           taaCurTex.value = frame.texture;
           taaHistTex.value = taaHistory[taaIndex].texture;
           taaPass.render(renderer);
