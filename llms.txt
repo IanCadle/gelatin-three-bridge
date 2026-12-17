@@ -1,6 +1,7 @@
 # @gelatin/three-bridge — AI Agent Migration Playbook (`llms.txt`)
 
-Dual-mode **Three.js r187 / R3F / Drei → `@gelatin/engine` WebGPU** conversion toolkit for AI coding agents (Claude, Codex, Gemini, Cursor) and CI pipelines.
+Website: https://gelatin.dev | Core engine: https://github.com/IanCadle/Gelatin | Native runtime: https://github.com/IanCadle/gelatin-native
+Dual-mode **Three.js r187 / R3F / Drei → `@gelatin/engine` WebGPU** interoperability and source-migration toolkit for AI coding agents (Claude, Codex, Gemini, Cursor) and CI pipelines.
 Also read `@gelatin/engine/llms.txt` for the full native Gelatin API surface.
 
 ---
@@ -10,7 +11,7 @@ Also read `@gelatin/engine/llms.txt` for the full native Gelatin API surface.
 | Goal | Command | Upstream `src/*` Edits | Runtime Dependencies | Performance & Bundle | Best For |
 | :--- | :--- | :---: | :--- | :--- | :--- |
 | **Instant WebGPU & Native Vulkan/DX12** | `gelatin-convert --mode drop-in <repo>` | **0** | `@gelatin/three-bridge` + `@gelatin/engine` | Fast-path PBR + Naga GLSL→WGSL / TSL bridge | Immediate zero-edit drop-in, rapid evaluation, or apps with heavy unmodified Three.js shader graphs |
-| **100% Pure Native `@gelatin/engine`** | `gelatin-convert --mode migrate --emit-ir --solve-plan --out <out> <repo>` | Rewritten cleanly into `<out>` | **`@gelatin/engine` ONLY** (`0` `three`, `0` bridge, `0` `@react-three/*`) | **Maximum GPU/CPU speed, smallest Brotli bundle, zero Naga/shim overhead** | Production migrations, long-term ownership, full Gelatin WebGPU / Huge Worlds / Compute / CLOD features |
+| **100% Pure Native `@gelatin/engine`** | `gelatin-convert --mode migrate --emit-ir --solve-plan --out <out> <repo>` | Rewritten cleanly into `<out>` | **`@gelatin/engine` ONLY** (`0` `three`, `0` bridge, `0` `@react-three/*`) | **Direct Gelatin execution, compact Brotli bundle, zero runtime bridge overhead** | Production migrations, long-term ownership, full Gelatin WebGPU / Huge Worlds / Compute / CLOD features |
 
 ---
 

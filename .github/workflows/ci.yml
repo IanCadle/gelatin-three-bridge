@@ -31,7 +31,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: IanCadle/Gelatin
-          token: ${{ secrets.GELATIN_READ_TOKEN || github.token }}
           path: Gelatin
 
       - name: Setup Node.js 22

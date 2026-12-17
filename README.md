@@ -1,50 +1,64 @@
-# `@gelatin/three-bridge`
+<p align="center">
+  <a href="https://gelatin.dev">
+    <img src="./docs/banner.jpg" alt="Gelatin Three Bridge — Drop-In Runtime & Source Migration Toolkit" width="100%" />
+  </a>
+</p>
 
-Zero-overhead **Three.js r187 → Gelatin WebGPU** dual-mode conversion toolkit: a zero-edit **drop-in runtime bridge (`--mode drop-in`)**, a type-directed **source-to-source native `@gelatin/engine` compiler (`--mode migrate`)**, and a **5/7-Gate automated verification harness**. Run unmodified real-world Three.js WebGL2 / WebGPU / TSL apps natively on **Gelatin WebGPU**, or migrate them outright into 100% pure `@gelatin/engine` repositories with **zero `three` or `@gelatin/three-bridge` runtime dependencies**.
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/tests-301%20passing-2563eb?style=flat-square" alt="301 Tests Passing" />
+  <a href="https://github.com/IanCadle/gelatin-three-bridge/actions"><img src="https://img.shields.io/github/actions/workflow/status/IanCadle/gelatin-three-bridge/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+  <a href="https://gelatin.dev"><img src="https://img.shields.io/badge/website-gelatin.dev-0891b2?style=flat-square" alt="gelatin.dev" /></a>
+</p>
 
-> **AI Coding Agents (Claude, Codex, Gemini, Cursor):** Read [`llms.txt`](./llms.txt) (also exported as `@gelatin/three-bridge/llms.txt`) for the concise 4-step migration & gap-filling playbook, decision matrix, and Top 10 WebGPU/Gelatin pitfalls.
+# Gelatin Three Bridge (`@gelatin/three-bridge`)
 
-## 3-Layer + SIMD Architecture
+A dual-mode interoperability and migration toolkit for bringing **Three.js r187**, **React Three Fiber (R3F)**, and **Drei** projects onto [**Gelatin**](https://github.com/IanCadle/Gelatin) WebGPU and [**Gelatin Native**](https://github.com/IanCadle/gelatin-native). Use **`--mode drop-in`** to run an existing Three.js app on Gelatin without editing application code, or **`--mode migrate`** to compile source files into standalone, idiomatic `@gelatin/engine` TypeScript/JavaScript with an automated multi-gate parity verifier.
 
-1. **Layer 1 — Fast-Path Gelatin WebGPU Runtime (`src/{renderer,scene-graph,materials,geometry,textures,math,animation,raycaster}.mjs`):**
-   - Structure-of-Arrays (SoA) dirty-slab scene graph and direct mapping onto `@gelatin/engine` WebGPU pipelines (PBR, instancing, shadows, clustered lights, MRT, ACES/AgX/Neutral tone mapping, alpha compositing, post-FX render targets, and WebGL2 compatibility shims).
-   - Drop-in Vite plugin (`src/vite-plugin.mjs`, `gelatinThreeBridgePlugin({ strictNoStockThree: true })`) that rewrites all `three` / `three/webgpu` / `three/tsl` / `three/addons/*` / `three/examples/jsm/*` imports and enforces zero stock Three.js leaks at bundle time.
+- **Website:** [gelatin.dev](https://gelatin.dev)
+- **Core engine:** [`IanCadle/Gelatin`](https://github.com/IanCadle/Gelatin)
+- **Native desktop & mobile runtime:** [`IanCadle/gelatin-native`](https://github.com/IanCadle/gelatin-native)
+- **AI coding agents (Claude, Codex, Gemini, Cursor):** read [`llms.txt`](./llms.txt) (also exported as `@gelatin/three-bridge/llms.txt`) for the 4-step migration & gap-filling playbook, decision matrix, and WebGPU/Gelatin conversion guide.
+
+## Architecture
+
+1. **Layer 1 — Fast-Path Gelatin WebGPU Adapter (`src/{renderer,scene-graph,materials,geometry,textures,math,animation,raycaster}.mjs`):**
+   - Structure-of-Arrays (SoA) dirty-slab scene graph mapping Three.js scene objects, PBR materials, instancing, shadows, clustered lights, MRT, ACES/AgX/Neutral tone mapping, alpha compositing, and post-FX render targets onto `@gelatin/engine` WebGPU pipelines.
+   - Drop-in Vite plugin (`src/vite-plugin.mjs`, `gelatinThreeBridgePlugin({ strictNoStockThree: true })`) that aliases `three`, `three/webgpu`, `three/tsl`, `three/addons/*`, and `three/examples/jsm/*` imports cleanly at bundle time.
 2. **Layer 2 — Rust/WASM `naga 31.0.1` GLSL 100/300 → WGSL Bridge (`crates/gelatin-glsl-bridge/`, `dist/gelatin_glsl_bridge.wasm`, `src/custom-shader-pass.mjs`):**
    - Compiles custom `ShaderMaterial`, `RawShaderMaterial`, `onBeforeCompile`, and MIT `ShaderChunk` (`src/shader-chunks.mjs`) GLSL 100/300 es shaders live into baseline WebGPU 1.0 WGSL via Rust `naga 31.0.1` compiled to WASM (shipped pre-built in `dist/gelatin_glsl_bridge.wasm`).
-   - Handles MRT / `WebGLRenderTarget` (4× MSAA depth resolve, self-sampling snapshots, compute mipmap downsampling, `FloatType` → `rgba16float` WebGPU 1.0 legalization), `THREE.Points` instanced-quad conversion, uniform-control-flow derivative hoisting, and `sampler2DShadow` `SampleLevel::Zero` legalization.
+   - Handles MRT / `WebGLRenderTarget` (4× MSAA depth resolve, self-sampling snapshots, compute mipmap downsampling, `FloatType` → `rgba16float` legalization), `THREE.Points` instanced quads, uniform-control-flow derivative hoisting, and `sampler2DShadow` legalization.
 3. **Layer 3 — Two-Tier `three/tsl` Compiler (`src/tsl-compiler.mjs`, `src/tsl.mjs`, `src/webgpu.mjs`):**
-   - Translates `three/tsl` node graphs and `MeshStandardNodeMaterial` / `MeshPhysicalNodeMaterial` / `WebGPURenderer` apps directly to baseline WebGPU 1.0 WGSL with zero Three.js runtime dependency.
+   - Translates `three/tsl` node graphs and `MeshStandardNodeMaterial` / `MeshPhysicalNodeMaterial` / `WebGPURenderer` scenes directly to baseline WebGPU 1.0 WGSL.
 4. **SIMD128 Transform Kernel (`crates/gelatin-xform/`, `dist/gelatin_xform.wasm`, `src/xform-wasm.mjs`):**
-   - `#![no_std]` WebAssembly SIMD128 scene-graph matrix hierarchy & world-transform batch evaluator (shipped pre-built in `dist/gelatin_xform.wasm`, zero Rust toolchain required for JS consumers).
-5. **Dual-Mode Conversion & 7-Gate Verification CLIs (`cli/gelatin-convert.mjs`, `cli/gelatin-verify-convert.mjs`, `src/migrate/`):**
-   - **`gelatin-convert --mode drop-in`** *(default; alias `--mode alias`)*: Scaffolds non-invasive Gelatin bridge configs without modifying upstream `src/*`.
-   - **`gelatin-convert --mode migrate`** *(CLI-only TypeScript `TypeChecker`, `0 KB` runtime)*: True 3-tier source-to-source compiler rewriting Three.js, React Three Fiber, Drei, and ecosystem repos into 100% pure, idiomatic `@gelatin/engine` code (`0` `three`, `0` `@types/three`, `0` `@gelatin/three-bridge`, `0` `@react-three/*`, `0` disguised mini-shims):
-     - **Tier 1:** Deterministic AST lowering for scene/viewer, cameras (`fov` deg → `fovY` rad), `vec3`/`mat4`/`quat`/Euler, exact sRGB-vs-linear `Color`, named geometries / zero-copy `MeshData`, PBR `MaterialInput` (`shadowCatcher: true`), Clustered Forward+ lights & static sun shadows (`shadowAutoUpdate: false` + `shadowBounds` + `viewer.invalidateSunShadow()`), static/dynamic `CompactScatter` (`updateScatter` + `RGB555` tint), glTF/animations, picking/BVH raycasting, **React Three Fiber / Drei JSX** (`@gelatin/engine/react` `createGelatinReact` / `<GelatinCanvas>`), and **ecosystem addons** (`postprocessing`, `CanvasTexture`/`VideoTexture`, `Points`/`Sprite`/`Line2`, `AudioListener`/`PositionalAudio`, `CSS2DRenderer`/`troika-three-text`, `cannon-es`/`@react-three/rapier`, `WebXR` IR).
-     - **Tier 2:** Automated `three/tsl` → `defineMaterial()` FieldGraph JS/TS lifting, ahead-of-time Rust `naga 31.0.1` GLSL → `.wgsl.mjs` emission (`0` runtime Naga, Reversed-Z + top-left UV normalization), and whole-program Pass-DAG recognizers collapsing FFT/PostFX/WBOIT/planar-mirror chains.
-     - **Tier 3:** Honest boundary emitting machine-verifiable `gelatin-migrate.ir.json` + `TODO_GELATIN_MIGRATE(<ID>)` markers that hard-fail Gate 0 until resolved natively.
-   - **`gelatin-verify-convert`**: Automated side-by-side live GPU verifier supporting **5-Gate `--verify-mode drop-in`** and **7-Gate `--verify-mode migrate`**:
-     - **Gate 0 (Native Purity — `migrate`):** AST + `package.json` + `dist/` + runtime check (`0` `three`/`@gelatin/three-bridge`, `0` disguised mini-shim classes, `0` unresolved `TODO_GELATIN_MIGRATE` markers, `window.THREE === undefined`).
-     - **Gate 1 (Provenance):** Active WebGPU backend, `0` stock Three.js leaks, `0` unowned GPU contexts.
-     - **Gate B (Native Telemetry — `migrate`):** Confirms `backend === 'webgpu'`, `0` bridge shim draws (`glslBridge === 0`, `tslShim === 0`), and enforces `--max-passes` & `--max-draw-calls` budgets.
-     - **Gate 2 (Lockstep Boot & Determinism):** Deterministic stepped-clock boot settling, cold boot time, max frame startup gap.
-     - **Gate 3 (Visual + Structural Parity):** Dual-oracle (`--oracle parity-1to1` or `--oracle native-cinema`) multi-frame MS-SSIM, CIEDE2000 median ΔE, tile P5/min SSIM, edge/silhouette IoU, quadrant radiometry, and `0` console/WebGPU errors.
-     - **Gate 4 (Interactive Parity):** Orbit drag, keyboard/UI input, raycasting, viewport resize, and VRAM leak verification.
-     - **Gate 5 (ABBA Performance, Hygiene & Bundle):** Steady-state bind-group/texture allocation hygiene (`0`/frame), submit count, CPU/GPU frame timing, VRAM, and (in `migrate`) Brotli bundle & `@ts-ignore` checks.
+   - `#![no_std]` WebAssembly SIMD128 scene-graph matrix hierarchy and world-transform batch evaluator (shipped pre-built; no Rust toolchain required for JS consumers).
+5. **Dual-Mode Conversion & Verification CLIs (`cli/gelatin-convert.mjs`, `cli/gelatin-verify-convert.mjs`, `src/migrate/`):**
+   - **`gelatin-convert --mode drop-in`** *(default; alias `--mode alias`)*: Scaffolds non-invasive bridge configuration without modifying upstream `src/*`.
+   - **`gelatin-convert --mode migrate`** *(CLI-only TypeScript `TypeChecker`, `0 KB` runtime)*: 3-tier source-to-source compiler converting Three.js, React Three Fiber, Drei, and common ecosystem addons into standalone `@gelatin/engine` code:
+     - **Tier 1:** Deterministic AST lowering for scenes/viewers, cameras (`fov` deg → `fovY` rad), `vec3`/`mat4`/`quat`/Euler, sRGB-vs-linear `Color`, named geometries / zero-copy `MeshData` (including multi-material `groups`), dynamic `BufferAttribute` updates (`updateMeshVertices`), PBR/Basic/Shadow materials & render states, Clustered Forward+ lights, static sun shadows, `CompactScatter`, glTF/animations/retargeting, BVH raycasting, **React Three Fiber / Drei JSX** (`@gelatin/engine/react`), and common addons (`postprocessing`, `CanvasTexture`/`VideoTexture`, `Points`/`Sprite`/`Line2`, `Reflector`, `TransformControls`, `AudioListener`/`PositionalAudio`, `CSS2DRenderer`/`troika-three-text`, `cannon-es`/`@react-three/rapier`).
+     - **Tier 2:** Automated `three/tsl` → `defineMaterial()` FieldGraph lifting, ahead-of-time Rust `naga 31.0.1` GLSL → `.wgsl.mjs` emission (Reversed-Z + top-left UV normalization), MRT & `CubeCamera` lowering, and Pass-DAG recognizers.
+     - **Tier 3:** Explicit boundary emitting machine-verifiable `gelatin-migrate.ir.json` + `gelatin-solve-plan.json` + `TODO_GELATIN_MIGRATE(<ID>)` markers for constructs that require manual porting (such as raw WebGL host-context escapes or WebXR sessions).
+   - **`gelatin-verify-convert`**: Automated side-by-side live GPU parity harness supporting **5-Gate `--verify-mode drop-in`** and **7-Gate `--verify-mode migrate`**:
+     - **Gate 0 (Native Purity — `migrate`):** Static AST + `package.json` + `dist/` + runtime check confirming standalone `@gelatin/engine` output with `0` unresolved `TODO_GELATIN_MIGRATE` markers.
+     - **Gate 1 (Provenance) & Gate B (Native Telemetry):** Verifies active WebGPU backend, pass/draw-call budgets, and `0` unexpected GPU contexts.
+     - **Gate 2 (Lockstep Boot & Determinism):** Stepped-clock startup settling and cold-boot telemetry.
+     - **Gate 3 (Visual & Structural Parity):** Multi-frame MS-SSIM, CIEDE2000 median ΔE, tile P5/min SSIM, edge/silhouette IoU, quadrant radiometry, and `0` console/WebGPU errors.
+     - **Gate 4 (Interactive Parity):** Orbit drag, keyboard/UI input, raycasting, viewport resize, and VRAM stability checks.
+     - **Gate 5 (Performance, Allocation Hygiene & Bundle):** Steady-state per-frame GPU allocation hygiene (`0`/frame), submit count, CPU/GPU frame timing, VRAM, and bundle budgets.
 
-## Verified 4-Repo Real-World GitHub Scorecard (RTX 3060)
+## Verified Public Open-Source Parity Results (RTX 3060)
 
-All 4 real-world upstream repositories were converted with **0 upstream `src/*` modifications**, **0 runtime console/WebGPU errors**, and **0 stock Three.js leaks**:
+Tested in `--mode drop-in` against unmodified public open-source Three.js repositories (**0 upstream `src/*` edits**, **0 console or WebGPU errors**):
 
-| Upstream Repository | Active Path | 5-Gate Verdict | MS-SSIM (`t0s`) | Median ΔE | Edge IoU | Cold Boot (Gelatin vs Stock) | Errors / Stock Leaks |
-| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :---: |
-| **`SamG-Coder/ProcThreeTree`** | `100%` Naga GLSL-Bridge | **5/5 PASS** | `0.99824` | `0.000` | `0.99441` | `3.06 s` vs `2.36 s` | `0 / 0` |
-| **`norio/tokyo-platform`** | `100%` Two-Tier `three/tsl` | **5/5 PASS** | `0.97645` (`0.97739` @ `t3s`) | `1.432` | `0.92713` | `11.56 s` vs `6.63 s` | `0 / 0` |
-| **`IanCadle/Ultra-Water`** | `100%` Naga GLSL-Bridge (28 GLSL3 shaders) | **5/5 PASS + 8/8 Presets** | `0.99811` (`0.99858` Underwater) | `0.790` (`0.516` Underwater) | `0.95971` | **`3.40 s` vs `4.84 s` (`1.36×` faster, `7.3×` less jank)** | `0 / 0` |
-| **`dgreenheck/ez-tree`** | `31.1%` Fast-Path + `68.9%` GLSL-Bridge | Provenance / Lockstep / Perf PASS | `0.81340` *(wind-animated foliage variance)* | `1.099` | `0.78062` | **`4.65 s` vs `5.88 s` (`1.26×` faster, `6.1×` less jank)** | `0 / 0` |
+| Upstream Repository | Active Path | Parity Verdict | MS-SSIM (`t0s`) | Median ΔE | Edge IoU | Console / GPU Errors |
+| :--- | :--- | :--- | ---: | ---: | ---: | :---: |
+| **`SamG-Coder/ProcThreeTree`** | `100%` Naga GLSL-Bridge | **5/5 PASS** | `0.99824` | `0.000` | `0.99441` | `0` |
+| **`norio/tokyo-platform`** | `100%` Two-Tier `three/tsl` | **5/5 PASS** | `0.97645` (`0.97739` @ `t3s`) | `1.432` | `0.92713` | `0` |
+| **`dgreenheck/ez-tree`** | `31.1%` Fast-Path + `68.9%` GLSL-Bridge | Provenance / Lockstep / Perf PASS | `0.81340` *(animated wind sway)* | `1.099` | `0.78062` | `0` |
 
 ## Quick Start
 
-Wire any Vite + Three.js project to `@gelatin/three-bridge` without editing application source code:
+Wire a Vite + Three.js project to `@gelatin/three-bridge` without modifying application source files:
 
 ```json
 {
@@ -70,16 +84,16 @@ export default defineConfig({
 ```bash
 # Dual-mode conversion CLI
 node cli/gelatin-convert.mjs --mode drop-in <three-repo>
-node cli/gelatin-convert.mjs --mode migrate --emit-ir --out <native-out-dir> <three-repo>
+node cli/gelatin-convert.mjs --mode migrate --emit-ir --solve-plan --out <native-out-dir> <three-repo>
 
-# 7-Gate native verification (Gate 0 Purity + Gate B Telemetry + Gates 1-5)
+# 7-Gate parity verification (Gate 0 Purity + Gate B Telemetry + Gates 1-5)
 node cli/gelatin-verify-convert.mjs --verify-mode migrate --cand-repo <native-out-dir> --ref-url <three-url> --cand-url <gelatin-url> --out ./verify-out
 ```
 
 ## Running Tests
 
 ```bash
-# Full Node unit, metric & migration compiler suite (235+ tests, CPU-only)
+# Full Node unit, visual-metric & migration compiler suite (301 tests, CPU-only)
 node --test test/*.test.mjs cli/verify-metrics.test.mjs test/migrate/*.test.mjs
 
 # Rust WASM GLSL bridge unit tests
@@ -88,4 +102,4 @@ cargo test --manifest-path crates/gelatin-glsl-bridge/Cargo.toml
 
 ## License
 
-MIT
+Released under the [MIT License](./LICENSE). Third-party notices (including Three.js MIT ShaderChunk and `naga` attributions) are listed in [`NOTICE`](./NOTICE).

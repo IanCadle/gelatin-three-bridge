@@ -1,9 +1,17 @@
 {
   "name": "@gelatin/three-bridge",
   "version": "0.1.0",
-  "description": "Zero-overhead 1:1 Three.js r187 -> @gelatin/engine WebGPU bridge with SoA dirty-slab scene graph, fast-path Gelatin PBR/CLOD/BVH/clustered lights, MRT, and MIT ShaderChunk.",
+  "description": "Dual-mode Three.js r187 / R3F / Drei to @gelatin/engine WebGPU drop-in runtime adapter and source-to-source migration toolkit.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://gelatin.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/IanCadle/gelatin-three-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/IanCadle/gelatin-three-bridge/issues"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
