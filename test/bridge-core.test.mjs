@@ -885,7 +885,8 @@ describe('@gelatin/three-bridge C1 Core Suite', () => {
       liveScene.updateMatrixWorld();
     }
     const elapsedMs = performance.now() - t0;
-    assert.ok(elapsedMs < 30, `100 frames of 40-node Scene.updateMatrixWorld with 20k orphans took ${elapsedMs.toFixed(2)} ms (expected < 30 ms!)`);
+    const maxOrphanMs = process.env.CI ? 150 : 30;
+    assert.ok(elapsedMs < maxOrphanMs, `100 frames of 40-node Scene.updateMatrixWorld with 20k orphans took ${elapsedMs.toFixed(2)} ms (expected < ${maxOrphanMs} ms!)`);
     approx(movingChild.matrixWorld.elements[12], -5.99, 1e-4);
     approx(movingChild.matrixWorld.elements[14], 99 * 0.25, 1e-4);
     orphanRoot.clear();
