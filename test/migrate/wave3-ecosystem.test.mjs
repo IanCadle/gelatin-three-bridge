@@ -1,6 +1,6 @@
 // Wave 3 Lane 3C regression tests: live Wave 3 GPU ecosystem lowering, R3F/Drei Wave 3 tags,
 // DecalGeometry, RectAreaLight, standalone .ktx2, crowd-instanced skinning (setPreSkin),
-// timestampQueries / setDrsScale / R3F static shadowBounds, drop-in renderer wiring, and llms.txt sync.
+// timestampQueries / setDrsScale / R3F static shadowBounds, and llms.txt sync.
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,8 +12,6 @@ import { migrateThreeRepo } from '../../src/migrate/index.mjs';
 import { createMigrationProgram, loadTypeScript } from '../../src/migrate/frontend/ts-program.mjs';
 import { analyzePassGraph } from '../../src/migrate/frontend/pass-graph-analyzer.mjs';
 import { matchPostFxPasses } from '../../src/migrate/recognizers/postfx-matcher.mjs';
-import { WebGLRenderer } from '../../src/renderer.mjs';
-import { Scene, PerspectiveCamera, RectAreaLight } from '../../src/scene-graph.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_ROOT = path.resolve(__dirname, '../..');
@@ -498,30 +496,7 @@ export function buildComposer(renderer, scene, camera) {
     assert.ok(compMatch.collapsedStages.some((s) => s.option?.includes('setSelection')));
   });
 
-  it('10. drop-in WebGLRenderer forwards setDrsScale/getDrsScale, timestampQueries, and syncs RectAreaLight into g4Scene.areaLights', () => {
-    const renderer = new WebGLRenderer({ antialias: true, trackTimestamp: true });
-    assert.equal(renderer.getDrsScale(), 1.0);
-    assert.equal(renderer.setDrsScale(0.72), 0.72);
-    assert.equal(renderer.getDrsScale(), 0.72);
-    assert.equal(renderer.setDrsScale(0.1), 0.5); // clamped to [0.5, 1.0]
-
-    const scene = new Scene();
-    const camera = new PerspectiveCamera(50, 1.5, 0.1, 100);
-    const area = new RectAreaLight(0xffe0c0, 6, 3.5, 1.5);
-    area.position.set(1, 3, -2);
-    scene.add(area);
-    renderer.render(scene, camera);
-
-    assert.ok(Array.isArray(renderer._g4Scene?.areaLights));
-    assert.equal(renderer._g4Scene.areaLights.length, 1);
-    assert.equal(renderer._g4Scene.areaLights[0].type, 'rect');
-    assert.equal(renderer._g4Scene.areaLights[0].width, 3.5);
-    assert.equal(renderer._g4Scene.areaLights[0].height, 1.5);
-    assert.deepEqual(renderer._g4Scene.areaLights[0].pos, [1, 3, -2]);
-    renderer.dispose();
-  });
-
-  it('11. llms.txt playbook documents all Wave 1-3 Gelatin capabilities and strict PASS vs PARTIAL verification gate', () => {
+  it('10. llms.txt playbook documents all Wave 1-3 Gelatin capabilities and strict PASS vs PARTIAL verification gate', () => {
     const llms = fs.readFileSync(path.join(BRIDGE_ROOT, 'llms.txt'), 'utf8');
     const requiredTokens = [
       'BC7',

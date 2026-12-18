@@ -439,338 +439,20 @@ export function formatAuditReport(audit) {
 }
 
 // ---------------------------------------------------------------------------
-// Pure Patchers (Vite Alias Plugin, HTML Importmap, Idiomatic Rewriter, Diff)
-// ---------------------------------------------------------------------------
-
-/**
- * Non-destructively wire `@gelatin/three-bridge/vite-plugin` into a Vite config string.
- * Preserves existing plugins and config structure; idempotent if already wired.
- */
-export function patchViteConfigContent(source, {
-  pluginImportSpecifier = '@gelatin/three-bridge/vite-plugin',
-  strictProvenance = true,
-} = {}) {
-  if (/gelatinThreeBridge\s*\(/.test(source) || source.includes(pluginImportSpecifier)) {
-    return { changed: false, content: source, note: 'Vite config already references @gelatin/three-bridge/vite-plugin.' };
-  }
-
-  const importLine = `import gelatinThreeBridge from '${pluginImportSpecifier}';\n`;
-  const pluginCall = `gelatinThreeBridge({ strictNoStockThree: ${strictProvenance ? 'true' : 'false'} })`;
-
-  // Insert import after the last top-level import statement, or at top of file.
-  let out = source;
-  const importMatches = [...out.matchAll(/^[ \t]*import\s+[^\n;]+;?[ \t]*$/gm)];
-  if (importMatches.length > 0) {
-    const last = importMatches[importMatches.length - 1];
-    const insertAt = last.index + last[0].length;
-    out = out.slice(0, insertAt) + '\n' + importLine.trimEnd() + out.slice(insertAt);
-  } else {
-    out = importLine + out;
-  }
-
-  // Case 1: existing `plugins: [ ... ]`
-  const pluginsRe = /(\bplugins\s*:\s*\[)/;
-  if (pluginsRe.test(out)) {
-    out = out.replace(pluginsRe, `$1 ${pluginCall},`);
-    return { changed: true, content: out, note: 'Injected gelatinThreeBridge() at head of Vite plugins array.' };
-  }
-
-  // Case 2: `defineConfig({ ... })` or `export default { ... }`
-  const defineObjRe = /(\bdefineConfig\s*\(\s*\{)/;
-  if (defineObjRe.test(out)) {
-    out = out.replace(defineObjRe, `$1\n  plugins: [${pluginCall}],`);
-    return { changed: true, content: out, note: 'Added plugins: [gelatinThreeBridge()] inside defineConfig({...}).' };
-  }
-
-  const defineFnObjRe = /(\bdefineConfig\s*\(\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\(\s*\{)/;
-  if (defineFnObjRe.test(out)) {
-    out = out.replace(defineFnObjRe, `$1\n  plugins: [${pluginCall}],`);
-    return { changed: true, content: out, note: 'Added plugins: [gelatinThreeBridge()] inside defineConfig(() => ({...})).' };
-  }
-
-  const exportObjRe = /(\bexport\s+default\s*\{)/;
-  if (exportObjRe.test(out)) {
-    out = out.replace(exportObjRe, `$1\n  plugins: [${pluginCall}],`);
-    return { changed: true, content: out, note: 'Added plugins: [gelatinThreeBridge()] inside export default {...}.' };
-  }
-
-  const exportFnObjRe = /(\bexport\s+default\s+(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\(\s*\{)/;
-  if (exportFnObjRe.test(out)) {
-    out = out.replace(exportFnObjRe, `$1\n  plugins: [${pluginCall}],`);
-    return { changed: true, content: out, note: 'Added plugins: [gelatinThreeBridge()] inside export default (...) => ({...}).' };
-  }
-
-  throw new Error('Could not locate a Vite config object (plugins / defineConfig / export default) to patch safely.');
-}
-
-/**
- * Inject or merge a `<script type="importmap">` pointing all 7 Three.js specifiers
- * at `@gelatin/three-bridge` for zero-bundler / vanilla HTML apps.
- */
-export function patchImportMapHtml(html, {
-  bridgeBaseUrl = './node_modules/@gelatin/three-bridge/src',
-} = {}) {
-  const base = bridgeBaseUrl.replace(/\/+$/, '');
-  const desiredImports = {
-    'three': `${base}/index.mjs`,
-    'three/webgpu': `${base}/webgpu.mjs`,
-    'three/tsl': `${base}/tsl.mjs`,
-    'three/addons/': `${base}/addons/`,
-    'three/examples/jsm/': `${base}/addons/`,
-    'three/examples/jsm/Addons.js': `${base}/addons/Addons.mjs`,
-    'three/src/': `${base}/`,
-  };
-
-  const mapRe = /(<script[^>]*type\s*=\s*["']importmap["'][^>]*>)([\s\S]*?)(<\/script>)/i;
-  const match = mapRe.exec(html);
-  if (match) {
-    let parsed = { imports: {} };
-    try { parsed = JSON.parse(match[2]); } catch { parsed = { imports: {} }; }
-    parsed.imports = { ...(parsed.imports ?? {}), ...desiredImports };
-    const nextJson = `\n${JSON.stringify(parsed, null, 2)}\n  `;
-    const nextHtml = html.slice(0, match.index) + match[1] + nextJson + match[3] + html.slice(match.index + match[0].length);
-    return { changed: nextHtml !== html, content: nextHtml, note: 'Merged @gelatin/three-bridge aliases into existing <script type="importmap">.' };
-  }
-
-  const tag = `  <script type="importmap">\n${JSON.stringify({ imports: desiredImports }, null, 2).split('\n').map((l) => '    ' + l).join('\n')}\n  </script>\n`;
-  if (/<head[^>]*>/i.test(html)) {
-    const nextHtml = html.replace(/(<head[^>]*>\r?\n?)/i, `$1${tag}`);
-    return { changed: true, content: nextHtml, note: 'Inserted <script type="importmap"> for @gelatin/three-bridge into <head>.' };
-  }
-  return { changed: true, content: tag + html, note: 'Prepended <script type="importmap"> for @gelatin/three-bridge.' };
-}
-
-/**
- * Rewrite direct Three.js ES/dynamic imports in a source file for `--mode idiomatic`.
- */
-export function rewriteSourceIdiomatic(source, { bridgeSpecifier = '@gelatin/three-bridge' } = {}) {
-  const replacements = [];
-  const rewriteSpec = (spec) => {
-    if (spec === 'three') return bridgeSpecifier;
-    if (spec === 'three/webgpu') return `${bridgeSpecifier}/webgpu`;
-    if (spec === 'three/tsl') return `${bridgeSpecifier}/tsl`;
-    if (spec.startsWith('three/addons/')) return `${bridgeSpecifier}/addons/${spec.slice('three/addons/'.length)}`;
-    if (spec === 'three/examples/jsm/Addons.js') return `${bridgeSpecifier}/examples/jsm/Addons.js`;
-    if (spec.startsWith('three/examples/jsm/')) return `${bridgeSpecifier}/examples/jsm/${spec.slice('three/examples/jsm/'.length)}`;
-    if (spec.startsWith('three/src/')) return `${bridgeSpecifier}/src/${spec.slice('three/src/'.length)}`;
-    return null;
-  };
-
-  let out = source.replace(
-    /(\b(?:import|export)\s+[^;"']{1,1200}\bfrom\s*|\bimport\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)(["'])([^"'\n]+)\2/g,
-    (full, prefix, quote, spec, offset) => {
-      const lineStart = source.lastIndexOf('\n', offset) + 1;
-      if (/^\s*(?:\/\/|\/\*|\*)/.test(source.slice(lineStart, offset))) return full;
-      const mapped = rewriteSpec(spec);
-      if (!mapped) return full;
-      replacements.push({ from: spec, to: mapped });
-      return `${prefix}${quote}${mapped}${quote}`;
-    },
-  );
-
-  // Flag synchronous readRenderTargetPixels calls with a clear inline migration hint (non-breaking).
-  const syncReadbacks = (out.match(/\breadRenderTargetPixels\s*\(/g) ?? []).length;
-  return {
-    changed: out !== source,
-    content: out,
-    replacements,
-    syncReadbacks,
-  };
-}
-
-/** Generate a compact unified diff preview between two text strings. */
-export function buildUnifiedDiff(relPath, before, after) {
-  const a = before.split(/\r?\n/);
-  const b = after.split(/\r?\n/);
-  const lines = [`--- a/${relPath}`, `+++ b/${relPath}`];
-  const maxLen = Math.max(a.length, b.length);
-  let i = 0, j = 0;
-  let hunks = 0;
-  // Simple line-aligned LCS-lite diff for small config/import edits
-  while (i < a.length || j < b.length) {
-    if (i < a.length && j < b.length && a[i] === b[j]) {
-      i++; j++; continue;
-    }
-    const startA = Math.max(0, i - 1);
-    const startB = Math.max(0, j - 1);
-    // Find next resync point within lookahead 12
-    let syncA = -1, syncB = -1;
-    outer: for (let dist = 1; dist <= 12; dist++) {
-      for (let da = 0; da <= dist; da++) {
-        const db = dist - da;
-        if (i + da < a.length && j + db < b.length && a[i + da] === b[j + db]) {
-          syncA = i + da; syncB = j + db; break outer;
-        }
-      }
-    }
-    const endA = syncA >= 0 ? syncA : a.length;
-    const endB = syncB >= 0 ? syncB : b.length;
-    lines.push(`@@ -${startA + 1},${endA - startA + (syncA >= 0 ? 1 : 0)} +${startB + 1},${endB - startB + (syncB >= 0 ? 1 : 0)} @@`);
-    if (startA < i) lines.push(` ${a[startA]}`);
-    for (let k = i; k < endA; k++) lines.push(`-${a[k]}`);
-    for (let k = j; k < endB; k++) lines.push(`+${b[k]}`);
-    if (syncA >= 0) lines.push(` ${a[syncA]}`);
-    i = syncA >= 0 ? syncA + 1 : a.length;
-    j = syncB >= 0 ? syncB + 1 : b.length;
-    hunks++;
-    if (hunks > 40 || lines.length > 200) {
-      lines.push(`... (diff truncated; total lines ${maxLen})`);
-      break;
-    }
-  }
-  return lines.join('\n');
-}
-
-function writeWithBackup(filePath, content, { dryRun, backup }) {
-  if (dryRun) return { written: false, backupPath: null };
-  let backupPath = null;
-  if (backup && fs.existsSync(filePath)) {
-    backupPath = `${filePath}.gelatin-backup`;
-    if (!fs.existsSync(backupPath)) fs.copyFileSync(filePath, backupPath);
-  }
-  fs.writeFileSync(filePath, content, 'utf8');
-  return { written: true, backupPath };
-}
-
-/**
- * Audit and convert a Three.js repository.
- * - `mode: 'drop-in'` (or backward-compatible `'alias'`, default): wires Vite alias plugin or HTML importmap with zero user-code mutation.
- * - `mode: 'migrate'` (replaces legacy `'idiomatic'`): runs the true TypeScript TypeChecker source-to-source native `@gelatin/engine` compiler.
- */
-export function convertThreeRepo(targetDir, {
-  mode = 'drop-in',
-  dryRun = false,
-  backup = true,
-  bridgeSpecifier = '@gelatin/three-bridge',
-  strictProvenance = true,
-  bridgeBaseUrl = './node_modules/@gelatin/three-bridge/src',
-} = {}) {
-  const normalizedMode = mode === 'alias' ? 'drop-in' : mode;
-  if (normalizedMode !== 'drop-in' && normalizedMode !== 'idiomatic') {
-    if (normalizedMode === 'migrate') {
-      throw new Error('Use async `migrateThreeRepo()` (or the CLI `--mode migrate`) for source-to-source native migration.');
-    }
-    throw new Error(`Invalid --mode "${mode}". Expected "drop-in" (alias) or "migrate".`);
-  }
-
-  const audit = auditThreeRepo(targetDir);
-  const changes = [];
-  const warnings = [...audit.warnings];
-  let strategy = normalizedMode;
-
-  if (normalizedMode === 'drop-in') {
-    if (audit.bundler.type === 'vite' && audit.bundler.configPath) {
-      strategy = 'vite-alias-plugin';
-      const before = fs.readFileSync(audit.bundler.configPath, 'utf8');
-      const res = patchViteConfigContent(before, {
-        pluginImportSpecifier: `${bridgeSpecifier}/vite-plugin`,
-        strictProvenance,
-      });
-      if (res.changed) {
-        const io = writeWithBackup(audit.bundler.configPath, res.content, { dryRun, backup });
-        changes.push({
-          file: audit.bundler.relConfigPath,
-          action: 'patch',
-          note: res.note,
-          written: io.written,
-          backupPath: io.backupPath,
-          diff: buildUnifiedDiff(audit.bundler.relConfigPath, before, res.content),
-        });
-      } else {
-        changes.push({ file: audit.bundler.relConfigPath, action: 'noop', note: res.note, written: false, diff: '' });
-      }
-    } else if (audit.bundler.type === 'html-importmap' && audit.bundler.configPath) {
-      strategy = 'html-importmap';
-      const before = fs.readFileSync(audit.bundler.configPath, 'utf8');
-      const res = patchImportMapHtml(before, { bridgeBaseUrl });
-      if (res.changed) {
-        const io = writeWithBackup(audit.bundler.configPath, res.content, { dryRun, backup });
-        changes.push({
-          file: audit.bundler.relConfigPath,
-          action: 'patch',
-          note: res.note,
-          written: io.written,
-          backupPath: io.backupPath,
-          diff: buildUnifiedDiff(audit.bundler.relConfigPath, before, res.content),
-        });
-      } else {
-        changes.push({ file: audit.bundler.relConfigPath, action: 'noop', note: res.note, written: false, diff: '' });
-      }
-    } else {
-      strategy = 'new-vite-config';
-      const outPath = path.join(audit.rootDir, 'vite.config.mjs');
-      const content = [
-        `import { defineConfig } from 'vite';`,
-        `import gelatinThreeBridge from '${bridgeSpecifier}/vite-plugin';`,
-        ``,
-        `export default defineConfig({`,
-        `  plugins: [gelatinThreeBridge({ strictNoStockThree: ${strictProvenance ? 'true' : 'false'} })],`,
-        `});`,
-        ``,
-      ].join('\n');
-      const io = writeWithBackup(outPath, content, { dryRun, backup: false });
-      changes.push({
-        file: 'vite.config.mjs',
-        action: 'create',
-        note: 'Generated standalone Vite config wiring @gelatin/three-bridge/vite-plugin.',
-        written: io.written,
-        backupPath: null,
-        diff: buildUnifiedDiff('vite.config.mjs', '', content),
-      });
-    }
-  } else {
-    // Idiomatic mode: rewrite direct three* specifiers in source files
-    strategy = 'idiomatic-source-rewrite';
-    for (const relPath of audit.filesWithThreeImports) {
-      const ext = path.extname(relPath).toLowerCase();
-      if (!CODE_EXTS.has(ext)) continue;
-      const fullPath = path.join(audit.rootDir, relPath);
-      const before = fs.readFileSync(fullPath, 'utf8');
-      const res = rewriteSourceIdiomatic(before, { bridgeSpecifier });
-      if (res.syncReadbacks > 0) {
-        warnings.push(`${relPath}: ${res.syncReadbacks} sync readRenderTargetPixels() call(s); consider switching to await renderer.readRenderTargetPixelsAsync().`);
-      }
-      if (res.changed) {
-        const io = writeWithBackup(fullPath, res.content, { dryRun, backup });
-        changes.push({
-          file: relPath,
-          action: 'rewrite',
-          note: `Rewrote ${res.replacements.length} Three.js import(s) to ${bridgeSpecifier}.`,
-          replacements: res.replacements,
-          written: io.written,
-          backupPath: io.backupPath,
-          diff: buildUnifiedDiff(relPath, before, res.content),
-        });
-      }
-    }
-  }
-
-  return {
-    audit,
-    mode,
-    strategy,
-    dryRun,
-    changes,
-    warnings,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// CLI Entrypoint (Unified Dual-Mode: --mode drop-in | --mode migrate)
+// CLI Entrypoint (Source-to-Source Native @gelatin/engine Migration)
 // ---------------------------------------------------------------------------
 
 export function parseConvertArgs(argv) {
   const opts = {
     targetDir: null,
-    mode: 'drop-in',
+    mode: 'migrate',
     outDir: null,
     dryRun: false,
     emitIr: false,
     solvePlan: false,
     strictPure: false,
+    auditOnly: false,
     json: false,
-    backup: true,
-    bridgeUrl: undefined,
     gelatinVersion: undefined,
     help: false,
   };
@@ -781,13 +463,12 @@ export function parseConvertArgs(argv) {
     else if (a === '--emit-ir') opts.emitIr = true;
     else if (a === '--solve-plan') opts.solvePlan = true;
     else if (a === '--strict-pure') opts.strictPure = true;
+    else if (a === '--audit-only') opts.auditOnly = true;
     else if (a === '--json') opts.json = true;
-    else if (a === '--no-backup') opts.backup = false;
     else if (a === '--mode' && argv[i + 1]) opts.mode = argv[++i];
     else if (a.startsWith('--mode=')) opts.mode = a.slice('--mode='.length);
     else if (a === '--out' && argv[i + 1]) opts.outDir = argv[++i];
     else if (a.startsWith('--out=')) opts.outDir = a.slice('--out='.length);
-    else if (a === '--bridge-url' && argv[i + 1]) opts.bridgeUrl = argv[++i];
     else if (a === '--gelatin-version' && argv[i + 1]) opts.gelatinVersion = argv[++i];
     else if (!a.startsWith('-') && !opts.targetDir) opts.targetDir = a;
   }
@@ -798,97 +479,74 @@ async function main() {
   const opts = parseConvertArgs(process.argv.slice(2));
   if (opts.help || !opts.targetDir) {
     console.log([
-      `Usage: gelatin-convert <target-dir> [--mode drop-in|migrate] [--out <dir>] [--emit-ir] [--solve-plan] [--strict-pure] [--dry-run] [--json] [--no-backup] [--bridge-url <url>]`,
+      `Usage: gelatin-convert <target-dir> [--out <dir>] [--emit-ir] [--solve-plan] [--strict-pure] [--audit-only] [--dry-run] [--json]`,
       ``,
-      `Modes:`,
-      `  --mode drop-in    (default; alias: --mode alias) Zero-edit runtime bridge via Vite plugin or HTML importmap.`,
-      `  --mode migrate    (replaces --mode idiomatic) True source-to-source compiler rewriting Three.js -> pure @gelatin/engine.`,
+      `Converts a Three.js / React Three Fiber / Drei project into standalone, idiomatic native @gelatin/engine code.`,
       ``,
-      `Migrate Options:`,
-      `  --out <dir>       Write the pure native @gelatin/engine output repository to <dir>.`,
+      `Options:`,
+      `  --out <dir>       Write the standalone native @gelatin/engine repository to <dir>.`,
       `  --emit-ir         Emit validated gelatin-migrate.ir.json (Pass-DAG + Tier-3 work items).`,
       `  --solve-plan      Emit deterministic machine-checkable per-task verification contracts (gelatin-solve-plan.json).`,
       `  --strict-pure     Exit with code 1 if Gate 0 static native purity fails or Tier-3 markers remain.`,
+      `  --audit-only      Scan Three.js usage & shaders and print a compatibility report without emitting code.`,
       `  --dry-run         Analyze, lower, and preview Gate 0 / IR results without modifying disk.`,
     ].join('\n'));
     process.exit(opts.help ? 0 : 1);
   }
 
-  const effectiveMode = opts.mode === 'alias'
-    ? 'drop-in'
-    : (opts.mode === 'idiomatic' ? 'migrate' : opts.mode);
+  if (opts.mode && opts.mode !== 'migrate') {
+    throw new Error(`Unsupported --mode "${opts.mode}". @gelatin/three-bridge compiles directly to native @gelatin/engine (drop-in runtime mode was removed).`);
+  }
 
-  if (effectiveMode === 'migrate') {
-    const { migrateThreeRepo, formatMigrationReport, formatSolverPlan } = await import('../src/migrate/index.mjs');
-    const result = await migrateThreeRepo(opts.targetDir, {
-      outDir: opts.outDir,
-      dryRun: opts.dryRun,
-      emitIr: opts.emitIr,
-      solvePlan: opts.solvePlan,
-      strictPure: opts.strictPure,
-      ...(opts.gelatinVersion ? { gelatinVersion: opts.gelatinVersion } : {}),
-    });
-
-    if (opts.json) {
-      const compact = {
-        mode: result.mode,
-        sourceRepo: result.sourceRepo,
-        dryRun: result.dryRun,
-        outDir: result.outDir,
-        strictPureFailed: result.strictPureFailed,
-        symbolSummary: result.symbolSummary,
-        passDagSummary: result.passDagSummary,
-        emittedWgslFiles: Object.keys(result.emittedFiles),
-        writtenFiles: result.writtenFiles,
-        ir: result.ir,
-        ...(opts.solvePlan ? { solverPlan: result.solverPlan } : {}),
-        purityReport: result.purityReport,
-      };
-      console.log(JSON.stringify(compact, null, 2));
-    } else {
-      console.log(formatMigrationReport(result));
-      if (opts.solvePlan) {
-        console.log(`\n${formatSolverPlan(result.solverPlan)}`);
-      }
-      if (opts.emitIr && opts.dryRun) {
-        console.log(`\n--- gelatin-migrate.ir.json (dry-run preview) ---`);
-        console.log(result.irJson);
-      }
-      console.log(`\nNext step: verify 7-Gate native purity, telemetry, visual & ABBA performance parity with:`);
-      console.log(`  node cli/gelatin-verify-convert.mjs --mode migrate --ref-url <three-url> --cand-url <gelatin-url> --out ./verify-out`);
-    }
-
-    if (result.strictPureFailed) {
-      process.exit(1);
-    }
+  if (opts.auditOnly) {
+    const audit = auditThreeRepo(opts.targetDir);
+    if (opts.json) console.log(JSON.stringify(audit, null, 2));
+    else console.log(formatAuditReport(audit));
     return;
   }
 
-  const result = convertThreeRepo(opts.targetDir, {
-    mode: effectiveMode,
+  const { migrateThreeRepo, formatMigrationReport, formatSolverPlan } = await import('../src/migrate/index.mjs');
+  const result = await migrateThreeRepo(opts.targetDir, {
+    outDir: opts.outDir,
     dryRun: opts.dryRun,
-    backup: opts.backup,
-    ...(opts.bridgeUrl ? { bridgeBaseUrl: opts.bridgeUrl } : {}),
+    emitIr: opts.emitIr,
+    solvePlan: opts.solvePlan,
+    strictPure: opts.strictPure,
+    ...(opts.gelatinVersion ? { gelatinVersion: opts.gelatinVersion } : {}),
   });
 
   if (opts.json) {
-    console.log(JSON.stringify(result, null, 2));
-    return;
+    const compact = {
+      mode: result.mode,
+      sourceRepo: result.sourceRepo,
+      dryRun: result.dryRun,
+      outDir: result.outDir,
+      strictPureFailed: result.strictPureFailed,
+      symbolSummary: result.symbolSummary,
+      passDagSummary: result.passDagSummary,
+      emittedWgslFiles: Object.keys(result.emittedFiles),
+      writtenFiles: result.writtenFiles,
+      ir: result.ir,
+      ...(opts.solvePlan ? { solverPlan: result.solverPlan } : {}),
+      purityReport: result.purityReport,
+    };
+    console.log(JSON.stringify(compact, null, 2));
+  } else {
+    console.log(formatMigrationReport(result));
+    if (opts.solvePlan) {
+      console.log(`\n${formatSolverPlan(result.solverPlan)}`);
+    }
+    if (opts.emitIr && opts.dryRun) {
+      console.log(`\n--- gelatin-migrate.ir.json (dry-run preview) ---`);
+      console.log(result.irJson);
+    }
+    console.log(`\nNext step: verify 7-Gate native purity, telemetry, visual & ABBA performance parity with:`);
+    console.log(`  node cli/gelatin-verify-convert.mjs --cand-repo <native-out-dir> --ref-url <three-url> --cand-url <gelatin-url> --out ./verify-out`);
   }
 
-  console.log(formatAuditReport(result.audit));
-  console.log(`\nMode: ${result.mode} | Strategy: ${result.strategy} | Dry-Run: ${result.dryRun}`);
-  if (result.changes.length === 0) {
-    console.log(`No file changes required.`);
-  } else {
-    for (const ch of result.changes) {
-      console.log(`\n[${ch.action.toUpperCase()}${result.dryRun ? ' PREVIEW' : ''}] ${ch.file} — ${ch.note}`);
-      if (ch.backupPath) console.log(`  Backup saved: ${ch.backupPath}`);
-      if (ch.diff) console.log(ch.diff);
-    }
+  if (result.strictPureFailed) {
+    process.exit(1);
   }
-  console.log(`\nNext step: verify 1:1 visual, structural, interactive & GPU parity with:`);
-  console.log(`  node cli/gelatin-verify-convert.mjs --ref-url <three-url> --cand-url <gelatin-url> --out ./verify-out`);
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

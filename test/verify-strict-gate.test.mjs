@@ -1,4 +1,4 @@
-// Wave 1 Lane 1C — Strict Release Verifier Gate & CI workflow tests (Astra #3, 45.04-45.08)
+// Strict 7-Gate Native Release Verifier & CI workflow tests
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,16 +11,6 @@ import {
 } from '../cli/gelatin-verify-convert.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-function makePassingDropInGates() {
-  return {
-    gate1: { pass: true },
-    gate2: { pass: true },
-    gate3: { pass: true },
-    gate4: { skipped: false, pass: true },
-    gate5: { skipped: false, pass: true },
-  };
-}
 
 function makePassingMigrateGates() {
   return {
@@ -35,9 +25,9 @@ function makePassingMigrateGates() {
 }
 
 test('(a) absent or skipped Gate 4 (interaction) yields PARTIAL and fails strict mode (exitCode 1)', () => {
-  const absent = makePassingDropInGates();
+  const absent = makePassingMigrateGates();
   delete absent.gate4;
-  const resAbsent = evaluateReleaseVerdict(absent, { verifyMode: 'drop-in' });
+  const resAbsent = evaluateReleaseVerdict(absent);
   assert.equal(resAbsent.verdict, 'PARTIAL');
   assert.equal(resAbsent.pass, false);
   assert.equal(resAbsent.strict, true);
@@ -46,8 +36,8 @@ test('(a) absent or skipped Gate 4 (interaction) yields PARTIAL and fails strict
   assert.deepEqual(resAbsent.failedGates, []);
   assert.equal(resAbsent.exitCode, 1);
 
-  const skipped = { ...makePassingDropInGates(), gate4: { skipped: true, pass: null } };
-  const resSkipped = evaluateReleaseVerdict(skipped, { verifyMode: 'drop-in' });
+  const skipped = { ...makePassingMigrateGates(), gate4: { skipped: true, pass: null } };
+  const resSkipped = evaluateReleaseVerdict(skipped);
   assert.equal(resSkipped.verdict, 'PARTIAL');
   assert.equal(resSkipped.pass, false);
   assert.deepEqual(resSkipped.skippedGates, ['interaction']);
@@ -55,8 +45,8 @@ test('(a) absent or skipped Gate 4 (interaction) yields PARTIAL and fails strict
 });
 
 test('(b) explicit Gate 5 (timing) skip yields PARTIAL and fails strict mode (exitCode 1)', () => {
-  const skippedTiming = { ...makePassingDropInGates(), gate5: { skipped: true, pass: null } };
-  const res = evaluateReleaseVerdict(skippedTiming, { verifyMode: 'drop-in' });
+  const skippedTiming = { ...makePassingMigrateGates(), gate5: { skipped: true, pass: null } };
+  const res = evaluateReleaseVerdict(skippedTiming);
   assert.equal(res.verdict, 'PARTIAL');
   assert.equal(res.pass, false);
   assert.equal(res.strict, true);
@@ -64,21 +54,20 @@ test('(b) explicit Gate 5 (timing) skip yields PARTIAL and fails strict mode (ex
   assert.deepEqual(res.failedGates, []);
   assert.equal(res.exitCode, 1);
 
-  // Both interaction & timing skipped
   const bothSkipped = {
-    ...makePassingDropInGates(),
+    ...makePassingMigrateGates(),
     gate4: { skipped: true, pass: null },
     gate5: { skipped: true, pass: null },
   };
-  const resBoth = evaluateReleaseVerdict(bothSkipped, { verifyMode: 'drop-in' });
+  const resBoth = evaluateReleaseVerdict(bothSkipped);
   assert.equal(resBoth.verdict, 'PARTIAL');
   assert.deepEqual(resBoth.skippedGates, ['interaction', 'timing']);
   assert.equal(resBoth.exitCode, 1);
 });
 
 test('(c) explicit --allow-partial exits 0 on PARTIAL verdict without ever claiming PASS', () => {
-  const skippedInteraction = { ...makePassingDropInGates(), gate4: { skipped: true, pass: null } };
-  const res = evaluateReleaseVerdict(skippedInteraction, { verifyMode: 'drop-in', allowPartial: true });
+  const skippedInteraction = { ...makePassingMigrateGates(), gate4: { skipped: true, pass: null } };
+  const res = evaluateReleaseVerdict(skippedInteraction, { allowPartial: true });
   assert.equal(res.verdict, 'PARTIAL', 'verdict must remain PARTIAL, never PASS');
   assert.equal(res.pass, false);
   assert.equal(res.strict, false);
@@ -86,8 +75,8 @@ test('(c) explicit --allow-partial exits 0 on PARTIAL verdict without ever claim
   assert.deepEqual(res.skippedGates, ['interaction']);
   assert.equal(res.exitCode, 0);
 
-  // Verify CLI flag parsing defaults to strict (allowPartial: false) and parses --allow-partial
   const strictCli = parseCliArgs(['--ref-url', 'http://127.0.0.1:1', '--cand-url', 'http://127.0.0.1:2', '--skip-gate4']);
+  assert.equal(strictCli.verifyMode, 'migrate');
   assert.equal(strictCli.skipGate4, true);
   assert.equal(strictCli.allowPartial, false);
 
@@ -103,16 +92,8 @@ test('(c) explicit --allow-partial exits 0 on PARTIAL verdict without ever claim
   assert.equal(devCli.allowPartial, true);
 });
 
-test('(d) all required gates run and pass yields PASS (exitCode 0) in drop-in and migrate modes', () => {
-  const dropIn = evaluateReleaseVerdict(makePassingDropInGates(), { verifyMode: 'drop-in' });
-  assert.equal(dropIn.verdict, 'PASS');
-  assert.equal(dropIn.pass, true);
-  assert.equal(dropIn.strict, true);
-  assert.deepEqual(dropIn.skippedGates, []);
-  assert.deepEqual(dropIn.failedGates, []);
-  assert.equal(dropIn.exitCode, 0);
-
-  const migrate = evaluateReleaseVerdict(makePassingMigrateGates(), { verifyMode: 'migrate' });
+test('(d) all 7 native migration gates run and pass yields PASS (exitCode 0)', () => {
+  const migrate = evaluateReleaseVerdict(makePassingMigrateGates());
   assert.equal(migrate.verdict, 'PASS');
   assert.equal(migrate.pass, true);
   assert.equal(migrate.strict, true);
@@ -121,34 +102,32 @@ test('(d) all required gates run and pass yields PASS (exitCode 0) in drop-in an
   assert.equal(migrate.exitCode, 0);
 });
 
-test('(e) any executed gate failure yields FAIL and exitCode 1 even when --allow-partial is set', () => {
+test('(e) any executed gate failure or missing Gate 0 yields FAIL and exitCode 1 even with --allow-partial', () => {
   const failedVisual = {
-    ...makePassingDropInGates(),
+    ...makePassingMigrateGates(),
     gate3: { pass: false },
     gate4: { skipped: true, pass: null },
   };
-  const resVisual = evaluateReleaseVerdict(failedVisual, { verifyMode: 'drop-in', allowPartial: true });
+  const resVisual = evaluateReleaseVerdict(failedVisual, { allowPartial: true });
   assert.equal(resVisual.verdict, 'FAIL');
   assert.equal(resVisual.pass, false);
   assert.deepEqual(resVisual.failedGates, ['gate3']);
   assert.deepEqual(resVisual.skippedGates, ['interaction']);
   assert.equal(resVisual.exitCode, 1);
 
-  // Skipped Gate 5 whose executed bundle-hygiene sub-check explicitly failed (pass: false)
   const failedSubcheck = {
     ...makePassingMigrateGates(),
     gate5: { skipped: true, pass: false, bundleMaintainability: { pass: false } },
   };
-  const resSub = evaluateReleaseVerdict(failedSubcheck, { verifyMode: 'migrate', allowPartial: true });
+  const resSub = evaluateReleaseVerdict(failedSubcheck, { allowPartial: true });
   assert.equal(resSub.verdict, 'FAIL');
   assert.deepEqual(resSub.failedGates, ['timing']);
   assert.deepEqual(resSub.skippedGates, ['timing']);
   assert.equal(resSub.exitCode, 1);
 
-  // Missing mandatory Gate 0 in migrate mode is a hard FAIL
   const missingGate0 = makePassingMigrateGates();
   delete missingGate0.gate0;
-  const resMissing = evaluateReleaseVerdict(missingGate0, { verifyMode: 'migrate', allowPartial: true });
+  const resMissing = evaluateReleaseVerdict(missingGate0, { allowPartial: true });
   assert.equal(resMissing.verdict, 'FAIL');
   assert.deepEqual(resMissing.failedGates, ['gate0']);
   assert.equal(resMissing.exitCode, 1);

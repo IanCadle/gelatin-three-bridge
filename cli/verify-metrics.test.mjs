@@ -29,10 +29,7 @@ import {
 import {
   auditThreeRepo,
   formatAuditReport,
-  patchViteConfigContent,
-  patchImportMapHtml,
-  rewriteSourceIdiomatic,
-  convertThreeRepo,
+  parseConvertArgs,
 } from './gelatin-convert.mjs';
 
 import {
@@ -291,35 +288,16 @@ describe('gelatin-convert.mjs — Repo Compatibility Auditor & Non-Destructive C
       assert.ok(reportText.includes('proc-tree-fixture'));
       assert.ok(reportText.includes('gelatin-glsl-bridge'));
 
-      // Dry-run alias mode must NOT touch disk
-      const dryRes = convertThreeRepo(tmp, { mode: 'alias', dryRun: true });
-      assert.equal(dryRes.strategy, 'vite-alias-plugin');
-      assert.equal(dryRes.changes.length, 1);
-      assert.equal(dryRes.changes[0].written, false);
-      assert.ok(dryRes.changes[0].diff.includes('@gelatin/three-bridge/vite-plugin'));
-      assert.equal(fs.readFileSync(path.join(tmp, 'vite.config.js'), 'utf8'), origVite);
-
-      // Live alias mode creates backup and is idempotent on second run
-      const liveRes = convertThreeRepo(tmp, { mode: 'alias', dryRun: false });
-      assert.equal(liveRes.changes[0].written, true);
-      assert.ok(fs.existsSync(path.join(tmp, 'vite.config.js.gelatin-backup')));
-      const secondRun = convertThreeRepo(tmp, { mode: 'alias', dryRun: false });
-      assert.equal(secondRun.changes[0].action, 'noop');
-
-      // Idiomatic dry-run rewrites real imports but leaves commented import alone
-      const idioRes = convertThreeRepo(tmp, { mode: 'idiomatic', dryRun: true });
-      assert.equal(idioRes.changes.length, 1);
-      assert.ok(idioRes.changes[0].diff.includes(`'@gelatin/three-bridge'`));
-      assert.ok(idioRes.changes[0].diff.includes(`'@gelatin/three-bridge/addons/controls/OrbitControls.js'`));
-      const rewrote = rewriteSourceIdiomatic(fs.readFileSync(path.join(tmp, 'src/shaders.js'), 'utf8'));
-      assert.ok(rewrote.content.includes(`// import * as IGNORED from 'three';`));
-      assert.equal(rewrote.syncReadbacks, 1);
+      // CLI defaults directly to pure native migration
+      const parsed = parseConvertArgs([tmp, '--out', path.join(tmp, 'native-out'), '--emit-ir']);
+      assert.equal(parsed.mode, 'migrate');
+      assert.equal(parsed.emitIr, true);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it('audits & patches a tokyo-platform-style WebGPU/TSL + vanilla HTML importmap fixture', () => {
+  it('audits a tokyo-platform-style WebGPU/TSL + vanilla HTML importmap fixture', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-conv-tokyo-'));
     try {
       fs.writeFileSync(path.join(tmp, 'index.html'), `<!doctype html><html><head><title>Tokyo</title></head><body><script type="module" src="./main.ts"></script></body></html>`);
@@ -345,20 +323,6 @@ describe('gelatin-convert.mjs — Repo Compatibility Auditor & Non-Destructive C
       for (const expected of ['rawGpuDeviceInterop', 'data3DTexture', 'customTslLightingOrQuad', 'tslNodeMaterial', 'timestampQueries']) {
         assert.ok(ids.has(expected), `Missing detected feature: ${expected}`);
       }
-
-      const conv = convertThreeRepo(tmp, { mode: 'alias', dryRun: true });
-      assert.equal(conv.strategy, 'html-importmap');
-      assert.ok(conv.changes[0].diff.includes('"three/webgpu"'));
-      assert.ok(conv.changes[0].diff.includes('"three/tsl"'));
-      const patched = patchImportMapHtml(fs.readFileSync(path.join(tmp, 'index.html'), 'utf8'));
-      assert.equal(patched.changed, true);
-      assert.ok(patched.content.includes('<script type="importmap">'));
-
-      // Verify patchViteConfigContent handles defineConfig(() => ({...})) too
-      const fnVite = `import { defineConfig } from 'vite';\nexport default defineConfig(() => ({\n  base: './',\n}));\n`;
-      const pv = patchViteConfigContent(fnVite);
-      assert.equal(pv.changed, true);
-      assert.ok(pv.content.includes('gelatinThreeBridge({ strictNoStockThree: true })'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

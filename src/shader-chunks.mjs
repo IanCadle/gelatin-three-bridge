@@ -1,5 +1,8 @@
-// Clean MIT ShaderChunk, ShaderLib, UniformsLib & UniformsUtils (preserving JS getter uniforms!).
-import { Color, Matrix3, Vector2, Vector3 } from './math.mjs';
+// Clean MIT ShaderChunk, ShaderLib, UniformsLib & UniformsUtils used by the AOT GLSL -> WGSL compiler.
+class Color { constructor(hex = 0xffffff) { this.r = ((hex >> 16) & 255) / 255; this.g = ((hex >> 8) & 255) / 255; this.b = (hex & 255) / 255; } clone() { return Object.assign(new Color(), this); } }
+class Vector2 { constructor(x = 0, y = 0) { this.x = x; this.y = y; } clone() { return new Vector2(this.x, this.y); } }
+class Vector3 { constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; } clone() { return new Vector3(this.x, this.y, this.z); } }
+class Matrix3 { constructor() { this.elements = [1, 0, 0, 0, 1, 0, 0, 0, 1]; } clone() { const m = new Matrix3(); m.elements = this.elements.slice(); return m; } }
 
 export const ShaderChunk = {
   common: /* glsl */ `

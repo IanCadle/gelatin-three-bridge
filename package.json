@@ -1,7 +1,7 @@
 {
   "name": "@gelatin/three-bridge",
-  "version": "0.1.0",
-  "description": "Dual-mode Three.js r187 / R3F / Drei to @gelatin/engine WebGPU drop-in runtime adapter and source-to-source migration toolkit.",
+  "version": "0.2.0",
+  "description": "Source-to-source migration compiler and 7-gate native parity verifier for converting Three.js, React Three Fiber, and Drei projects into standalone @gelatin/engine WebGPU code.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://gelatin.dev",
@@ -20,31 +20,17 @@
     "gelatin-verify-convert": "./cli/gelatin-verify-convert.mjs"
   },
   "dependencies": {
-    "@gelatin/engine": "file:../Gelatin"
+    "@gelatin/engine": "^1.7.3"
   },
   "exports": {
     ".": "./src/index.mjs",
-    "./webgpu": "./src/webgpu.mjs",
-    "./tsl": "./src/tsl.mjs",
-    "./vite-plugin": "./src/vite-plugin.mjs",
+    "./migrate": "./src/migrate/index.mjs",
     "./glsl-bridge-loader": "./src/glsl-bridge-loader.mjs",
-    "./addons/libs/*.js": "./src/addons/libs/*.mjs",
-    "./addons/libs/*": "./src/addons/libs/*.mjs",
-    "./addons/*.js": "./src/addons/*.mjs",
-    "./addons/*": "./src/addons/*.mjs",
-    "./examples/jsm/Addons.js": "./src/addons/Addons.mjs",
-    "./examples/jsm/libs/*.js": "./src/addons/libs/*.mjs",
-    "./examples/jsm/libs/*": "./src/addons/libs/*.mjs",
-    "./examples/jsm/*.js": "./src/addons/*.mjs",
-    "./examples/jsm/*": "./src/addons/*.mjs",
-    "./src/math/MathUtils.js": "./src/math.mjs",
-    "./src/math/MathUtils": "./src/math.mjs",
-    "./src/*": "./src/index.mjs",
     "./llms.txt": "./llms.txt",
     "./package.json": "./package.json"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs cli/verify-metrics.test.mjs test/migrate/*.test.mjs"
   },
   "devDependencies": {
     "@types/three": "^0.187.0",

@@ -26,7 +26,7 @@ import { PatchSet } from '../../src/migrate/codegen/patch-emitter.mjs';
 import { migrateThreeRepo } from '../../src/migrate/index.mjs';
 import { validateMigrateIr } from '../../src/migrate/ir/schema.mjs';
 import { lintNativePurity } from '../../src/migrate/ir/purity-linter.mjs';
-import { convertThreeRepo, parseConvertArgs } from '../../cli/gelatin-convert.mjs';
+import { parseConvertArgs } from '../../cli/gelatin-convert.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_ROOT = path.resolve(__dirname, '..', '..');
@@ -863,8 +863,8 @@ export class CustomModel extends PhysicalLightingModel {}
   assert.equal(result.strictPureFailed, true);
 });
 
-test('27. parseConvertArgs supports unified --mode drop-in | alias | migrate and all migrate flags', () => {
-  const a = parseConvertArgs(['./my-app', '--mode', 'migrate', '--out', './out-dir', '--emit-ir', '--strict-pure', '--dry-run', '--json']);
+test('27. parseConvertArgs defaults to pure native migrate mode and parses all migrate flags', () => {
+  const a = parseConvertArgs(['./my-app', '--out', './out-dir', '--emit-ir', '--strict-pure', '--dry-run', '--json']);
   assert.equal(a.targetDir, './my-app');
   assert.equal(a.mode, 'migrate');
   assert.equal(a.outDir, './out-dir');
@@ -873,31 +873,16 @@ test('27. parseConvertArgs supports unified --mode drop-in | alias | migrate and
   assert.equal(a.dryRun, true);
   assert.equal(a.json, true);
 
-  const b = parseConvertArgs(['./my-app', '--mode=drop-in']);
-  assert.equal(b.mode, 'drop-in');
-
-  const c = parseConvertArgs(['./my-app', '--mode', 'alias']);
-  assert.equal(c.mode, 'alias');
+  const b = parseConvertArgs(['./my-app', '--audit-only']);
+  assert.equal(b.mode, 'migrate');
+  assert.equal(b.auditOnly, true);
 });
 
-test('28. convertThreeRepo --mode drop-in (and backward-compatible alias) preserves frozen zero-edit bridge behavior', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-dropin-'));
-  try {
-    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ name: 'dropin-test', dependencies: { three: '^0.187.0' } }));
-    fs.writeFileSync(path.join(tmp, 'vite.config.js'), `import { defineConfig } from 'vite';\nexport default defineConfig({});\n`);
-    fs.writeFileSync(path.join(tmp, 'main.js'), `import * as THREE from 'three';\nexport const s = new THREE.Scene();\n`);
-
-    const r1 = convertThreeRepo(tmp, { mode: 'drop-in', dryRun: true });
-    assert.equal(r1.strategy, 'vite-alias-plugin');
-    assert.equal(r1.changes.length, 1);
-    assert.ok(r1.changes[0].diff.includes('gelatinThreeBridge'));
-
-    const r2 = convertThreeRepo(tmp, { mode: 'alias', dryRun: true });
-    assert.equal(r2.strategy, 'vite-alias-plugin');
-    assert.equal(r2.changes.length, 1);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+test('28. CLI rejects removed --mode drop-in with a clear error pointing to native migration', () => {
+  assert.throws(
+    () => execFileSync(process.execPath, [CLI_PATH, '.', '--mode', 'drop-in'], { encoding: 'utf8', stdio: 'pipe' }),
+    /drop-in runtime mode was removed/i,
+  );
 });
 
 test('29. CLI subprocess `cli/gelatin-convert.mjs --mode migrate --dry-run --emit-ir --json` works end-to-end', () => {

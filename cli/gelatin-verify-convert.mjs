@@ -2111,12 +2111,10 @@ export async function verifyConvertedRepo({
  * `timing` / Gate 5) are skipped or absent — it reports `"PARTIAL"` and fails with exit code 1
  * under strict mode (`allowPartial: false`) unless `--allow-partial` is explicitly requested.
  */
-export function evaluateReleaseVerdict(gates, { verifyMode = 'drop-in', allowPartial = false } = {}) {
+export function evaluateReleaseVerdict(gates, { verifyMode = 'migrate', allowPartial = false } = {}) {
   const strict = !allowPartial;
   const g = gates ?? {};
-  const requiredKeys = verifyMode === 'migrate'
-    ? ['gate0', 'gate1', 'gateB', 'gate2', 'gate3', 'gate4', 'gate5']
-    : ['gate1', 'gate2', 'gate3', 'gate4', 'gate5'];
+  const requiredKeys = ['gate0', 'gate1', 'gateB', 'gate2', 'gate3', 'gate4', 'gate5'];
 
   const skippedGates = [];
   const failedGates = [];
@@ -2167,7 +2165,7 @@ export function evaluateReleaseVerdict(gates, { verifyMode = 'drop-in', allowPar
 export function parseCliArgs(argv) {
   const opts = {
     refUrl: null, candUrl: null, outDir: path.resolve(process.cwd(), 'verify-convert-out'),
-    verifyMode: 'drop-in', mode: 'parity-1to1', oracle: null,
+    verifyMode: 'migrate', mode: 'parity-1to1', oracle: null,
     candRepoDir: null, refDistDir: null, maxPasses: null, maxDrawCalls: null,
     width: 1280, height: 720, cpu: false,
     skipGate4: false, skipGate5: false, allowPartial: false, abbaFrames: 120, hotkeys: ['KeyW', 'KeyD'], help: false,
@@ -2205,7 +2203,7 @@ async function main() {
       ``,
       `Options:`,
       `  --out <dir>              Output directory for diff PNGs & JSON report (default: ./verify-convert-out)`,
-      `  --verify-mode <mode>     drop-in (default, 5-Gate) | migrate (7-Gate native purity + telemetry)`,
+      `  --verify-mode <mode>     migrate (default, 7-Gate native purity + telemetry + visual/perf parity)`,
       `  --mode <mode>            parity-1to1 (default) | cinema | native-cinema`,
       `  --oracle <oracle>        parity-1to1 | native-cinema`,
       `  --cand-repo <dir>        Migrated candidate repository directory (for Gate 0 static purity)`,

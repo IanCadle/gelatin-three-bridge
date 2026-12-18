@@ -1,21 +1,23 @@
 # @gelatin/three-bridge — AI Agent Migration Playbook (`llms.txt`)
 
 Website: https://gelatin.dev | Core engine: https://github.com/IanCadle/Gelatin | Native runtime: https://github.com/IanCadle/gelatin-native
-Dual-mode **Three.js r187 / R3F / Drei → `@gelatin/engine` WebGPU** interoperability and source-migration toolkit for AI coding agents (Claude, Codex, Gemini, Cursor) and CI pipelines.
+Source-to-source **Three.js / React Three Fiber / Drei → pure native `@gelatin/engine`** migration compiler and 7-gate parity verifier for developers, AI coding agents (Claude, Codex, Gemini, Cursor), and CI pipelines.
 Also read `@gelatin/engine/llms.txt` for the full native Gelatin API surface.
 
 ---
 
-## 1. Decision Matrix: `--mode drop-in` vs `--mode migrate`
+## 1. Quick Command (Pure Native `@gelatin/engine` Output)
 
-| Goal | Command | Upstream `src/*` Edits | Runtime Dependencies | Performance & Bundle | Best For |
-| :--- | :--- | :---: | :--- | :--- | :--- |
-| **Instant WebGPU & Native Vulkan/DX12** | `gelatin-convert --mode drop-in <repo>` | **0** | `@gelatin/three-bridge` + `@gelatin/engine` | Fast-path PBR + Naga GLSL→WGSL / TSL bridge | Immediate zero-edit drop-in, rapid evaluation, or apps with heavy unmodified Three.js shader graphs |
-| **100% Pure Native `@gelatin/engine`** | `gelatin-convert --mode migrate --emit-ir --solve-plan --out <out> <repo>` | Rewritten cleanly into `<out>` | **`@gelatin/engine` ONLY** (`0` `three`, `0` bridge, `0` `@react-three/*`) | **Direct Gelatin execution, compact Brotli bundle, zero runtime bridge overhead** | Production migrations, long-term ownership, full Gelatin WebGPU / Huge Worlds / Compute / CLOD features |
+```bash
+npx gelatin-convert --emit-ir --solve-plan --out ./native-app ./three-app
+```
+
+- **Input:** Unmodified Three.js / R3F / Drei repository (`./three-app` is never mutated).
+- **Output:** Standalone, idiomatic **`@gelatin/engine` ONLY** repository (`0` `three`, `0` runtime bridge, `0` `@react-three/*`) with direct WebGPU execution, full tree-shaking, and zero shim overhead.
 
 ---
 
-## 2. Honest Automation Scope (`--mode migrate`)
+## 2. Honest Automation Scope
 
 The deterministic TypeScript-TypeChecker compiler automatically lowers **~99%+ of real-world Three.js, React Three Fiber, Drei, and ecosystem apps** with **0 KB runtime overhead**:
 
@@ -35,7 +37,7 @@ Follow these 4 steps strictly when finishing any remaining `TODO_GELATIN_MIGRATE
 ### Step 1 — Inspect the Machine-Verifiable Contract
 1. Run:
    ```bash
-   npx gelatin-convert --mode migrate --emit-ir --solve-plan --out ./native-app ./three-app
+   npx gelatin-convert --emit-ir --solve-plan --out ./native-app ./three-app
    ```
 2. Read three files before editing a single line of code:
    - `native-app/gelatin-migrate.ir.json` (exact `workItems[]`, `framePassDag[]`, `legacyConstructs`, `extractedUniforms`, `invariants`)
@@ -73,7 +75,6 @@ Use `@gelatin/engine`'s real native primitives:
 Run the 7-Gate verifier against the live reference (stock Three.js) and migrated native Gelatin app:
 ```bash
 npx gelatin-verify-convert \
-  --verify-mode migrate \
   --cand-repo ./native-app \
   --ref-url http://127.0.0.1:4173 \
   --cand-url http://127.0.0.1:4174 \

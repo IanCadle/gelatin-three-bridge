@@ -984,7 +984,8 @@ export function setupSun(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
     assert.ok(readme.includes('llms.txt'), 'README.md must link to llms.txt');
 
     // Verify all required agent playbook sections & pitfalls
-    assert.ok(llms.includes('--mode drop-in') && llms.includes('--mode migrate'));
+    assert.ok(llms.includes('gelatin-convert') && llms.includes('--emit-ir'));
+    assert.ok(!llms.includes('--mode drop-in'), 'drop-in mode must not appear in llms.txt');
     assert.ok(llms.includes('95–99%') || llms.includes('95-99%') || llms.includes('99%+'));
     assert.ok(llms.includes('TODO_GELATIN_MIGRATE'));
     assert.ok(llms.includes('gelatin-migrate.ir.json'));

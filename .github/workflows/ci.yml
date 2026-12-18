@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   test:
-    name: Bridge Test Suite (${{ matrix.os }}, Node 22)
+    name: Migrator Test Suite (${{ matrix.os }}, Node 22)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -23,26 +23,16 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout @gelatin/three-bridge
-        uses: actions/checkout@v4
-        with:
-          path: gelatin-three-bridge
-
-      - name: Checkout sibling @gelatin/engine
-        uses: actions/checkout@v4
-        with:
-          repository: IanCadle/Gelatin
-          path: Gelatin
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - name: Install dependencies
-        working-directory: gelatin-three-bridge
         run: npm install --no-audit --no-fund
 
-      - name: Run full bridge, CLI, and migrator test suite
-        working-directory: gelatin-three-bridge
+      - name: Run migrator, AOT GLSL->WGSL, and verifier test suite
         shell: bash
         run: node --test test/*.test.mjs cli/verify-metrics.test.mjs test/migrate/*.test.mjs
